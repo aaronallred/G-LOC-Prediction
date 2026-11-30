@@ -1,18 +1,13 @@
 import pytest
 
-from src.models.extreme_gradient_boosting import ExtremeGradientBoostingModel
-from src.models.k_nearest_neighbors import KNearestNeighborsModel
-from src.models.linear_discriminant_analysis import LinearDiscriminantAnalysisModel
-from src.models.logistic_regression import LogisticRegressionModel
-from src.models.random_forest import RandomForestModel
-from src.models.support_vector_machine import SupportVectorMachineModel
+from src.models.model_factory import ModelFactory
 
 
 @pytest.mark.parametrize(
-    "model_cls, expected_hyperparameters",
+    "model_name, expected_hyperparameters",
     [
         (
-            LogisticRegressionModel,
+            "LogReg",
             {
                 "baseline_window": 5,
                 "window_size": 12.5,
@@ -23,7 +18,7 @@ from src.models.support_vector_machine import SupportVectorMachineModel
             },
         ),
         (
-            RandomForestModel,
+            "RF",
             {
                 "baseline_window": 18.75,
                 "window_size": 7.5,
@@ -34,7 +29,7 @@ from src.models.support_vector_machine import SupportVectorMachineModel
             },
         ),
         (
-            LinearDiscriminantAnalysisModel,
+            "LDA",
             {
                 "baseline_window": 46.25,
                 "window_size": 15,
@@ -45,7 +40,7 @@ from src.models.support_vector_machine import SupportVectorMachineModel
             },
         ),
         (
-            SupportVectorMachineModel,
+            "SVM",
             {
                 "baseline_window": 32.5,
                 "window_size": 15,
@@ -56,7 +51,7 @@ from src.models.support_vector_machine import SupportVectorMachineModel
             },
         ),
         (
-            ExtremeGradientBoostingModel,
+            "EGB",
             {
                 "baseline_window": 46.25,
                 "window_size": 12.5,
@@ -67,7 +62,7 @@ from src.models.support_vector_machine import SupportVectorMachineModel
             },
         ),
         (
-            KNearestNeighborsModel,
+            "KNN",
             {
                 "baseline_window": 32.5,
                 "window_size": 15,
@@ -79,6 +74,6 @@ from src.models.support_vector_machine import SupportVectorMachineModel
         ),
     ],
 )
-def test_traditional_models_expose_legacy_hyperparameters(model_cls, expected_hyperparameters):
-    model = model_cls()
+def test_traditional_models_expose_legacy_hyperparameters(model_name, expected_hyperparameters):
+    model = ModelFactory.create_model(model_name)
     assert model.data_pipeline_hyperparameters == expected_hyperparameters

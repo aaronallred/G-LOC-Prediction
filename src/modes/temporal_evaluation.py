@@ -8,12 +8,17 @@ import matplotlib.pyplot as plt
 import numpy as np
 
 from src.Data_Pipeline.data_pipeline import DataPipeline
-from src.advanced_experiment_utils import baseline_down_select, get_advanced_predictions_and_targets
+from src.experiment_utils import (
+	apply_imbalance,
+	baseline_down_select,
+	compute_classification_metrics,
+	get_advanced_predictions_and_targets,
+	get_hyperparameters_from_json,
+	save_run_config,
+)
 from src.model_type import ModelType
 from src.models.base import BaseModel
 from src.models.model_factory import ModelFactory
-from src.modes.sensor_ablation import _evaluate_model, _save_run_config
-from src.traditional_experiment_utils import apply_imbalance, get_hyperparameters_from_json
 
 
 def run_temporal_evaluation_training(
@@ -37,7 +42,7 @@ def run_temporal_evaluation_training(
 	results_root = Path(project_root_path / training_config["save_results_folder"]) / model_type.get_folder_name()
 	results_root.mkdir(parents=True, exist_ok=True)
 
-	config_path = _save_run_config(config, results_root)
+	config_path = save_run_config(config, results_root)
 	logging.info("Saved run config to %s", config_path)
 
 	if config.get("traditional_data_parameters", {}).get("backstep", 0):
@@ -279,7 +284,7 @@ def _run_traditional_fold(
 		fold_model.set_model_parameters({"random_state": random_seed})
 
 	fold_model.train(X_train, y_train)
-	fold_metrics = _evaluate_model(y_test, fold_model.predict(X_test))
+	fold_metrics = compute_classification_metrics(y_test, fold_model.predict(X_test))
 
 	fold_result = {
 		"fold": kfold_id,
@@ -327,7 +332,7 @@ def _run_advanced_fold(
 		step_size=10,
 		batch_size=fold_model.best_params["batch_size"],
 	)
-	fold_metrics = _evaluate_model(actual_labels, predicted_labels)
+	fold_metrics = compute_classification_metrics(actual_labels, predicted_labels)
 
 	fold_result = {
 		"fold": kfold_id,

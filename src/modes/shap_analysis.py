@@ -9,7 +9,7 @@ import pandas as pd
 import numpy as np
 import matplotlib.pyplot as plt
 
-from src.modes.shap_grouped_plots import plot_all_grouped_shap_bars
+from src.modes.shap_grouped_plots import plot_all_grouped_shap_bars, select_class_explanation
 
 logger = logging.getLogger(__name__)
 
@@ -143,22 +143,12 @@ def run_shap_analysis(
         )
         return
 
-    saved_models_dir = _resolve_path(
-        project_root,
-        shap_config.get("saved_models_folder", "ModelSave/Sensor_Ablation"),
-    )
+    saved_models_dir = Path(project_root) / shap_config.get("saved_models_folder", "ModelSave/Sensor_Ablation")
+    model_type_folder = model_type.get_folder_name()
+    if saved_models_dir.name != model_type_folder:
+        saved_models_dir = saved_models_dir / model_type_folder
 
-    save_results_dir = _resolve_path(
-        project_root,
-        shap_config.get("save_results_folder", "Results/SHAP_Analysis"),
-    )
-
-    saved_models_dir = _append_model_type_folder_if_needed(
-        saved_models_dir,
-        model_type,
-    )
-
-    save_results_dir = save_results_dir / model_type.get_folder_name()
+    save_results_dir = Path(project_root) / shap_config.get("save_results_folder", "Results/SHAP_Analysis") / model_type_folder
 
     nsamples_train = shap_config.get("nsamples_train", 100)
     nsamples_test = shap_config.get("nsamples_test", 50)
@@ -177,37 +167,22 @@ def run_shap_analysis(
     logger.info("Feature Group: %s", feature_group)
 
     for group_index, feature_streams in enumerate(streams, start=1):
-        logger.info(
-            "Running stream group %d/%d: %s",
-            group_index,
-            len(streams),
-            feature_streams,
-        )
-
+        logger.info("Running stream group %d/%d: %s", group_index, len(streams), feature_streams)
         stream_str = "-".join(feature_streams)
 
         for model_name in models:
             logger.info("Running SHAP for model: %s", model_name)
-
             model_template = model_factory.create_model(model_name)
-
             metadata_path = saved_models_dir / model_name / stream_str / "metadata.json"
 
             for kfold_id in range(num_splits):
                 fold_num = kfold_id + 1
-
                 output_path = (
-                    save_results_dir
-                    / model_name
-                    / stream_str
-                    / f"fold_{fold_num}_shap_explanation.pkl"
+                    save_results_dir / model_name / stream_str / f"fold_{fold_num}_shap_explanation.pkl"
                 )
 
                 if output_path.exists() and not overwrite:
-                    logger.info(
-                        "Skipping existing SHAP explanation: %s",
-                        output_path,
-                    )
+                    logger.info("Skipping existing SHAP explanation: %s", output_path)
                     continue
 
                 X_train, X_test, _y_train, _y_test, select_features = pipeline.get_data(
@@ -220,32 +195,27 @@ def run_shap_analysis(
                 )
 
                 if metadata_path.exists():
-                    metadata = _load_model_metadata(metadata_path)
+                    with metadata_path.open("r") as handle:
+                        metadata = json.load(handle)
                     _validate_feature_names_match(
                         current_feature_names=select_features,
                         saved_feature_names=metadata.get("feature_names", []),
                         metadata_path=metadata_path,
                     )
 
-                model_path = (
-                    saved_models_dir
-                    / model_name
-                    / stream_str
-                    / f"fold_{fold_num}.pkl"
-                )
-
+                model_path = saved_models_dir / model_name / stream_str / f"fold_{fold_num}.pkl"
                 if not model_path.exists():
-                    raise FileNotFoundError(f"Saved model not found: %s", model_path)
+                    raise FileNotFoundError(f"Saved model not found: {model_path}")
 
                 logger.info("Loading trained model from %s", model_path)
-                trained_model = _load_trained_model(model_path)
+                with model_path.open("rb") as handle:
+                    trained_model = pickle.load(handle)
 
-                if hasattr(trained_model, "n_features_in_"):
-                    if trained_model.n_features_in_ != X_train.shape[1]:
-                        raise ValueError(
-                            f"Saved model expects {trained_model.n_features_in_} features, "
-                            f"but recreated X_train has {X_train.shape[1]}."
-                )
+                if hasattr(trained_model, "n_features_in_") and trained_model.n_features_in_ != X_train.shape[1]:
+                    raise ValueError(
+                        f"Saved model expects {trained_model.n_features_in_} features, "
+                        f"but recreated X_train has {X_train.shape[1]}."
+                    )
 
                 explanation = create_shap_explanation(
                     model=trained_model,
@@ -259,44 +229,6 @@ def run_shap_analysis(
 
                 _validate_explanation_feature_names(explanation, select_features)
                 save_shap_explanation(explanation, output_path)
-
-
-def _load_trained_model(model_path: Path):
-    """Load one saved fold model."""
-
-    with model_path.open("rb") as handle:
-        return pickle.load(handle)
-
-
-def _load_model_metadata(metadata_path: Path) -> dict:
-    """Load metadata saved alongside trained fold models."""
-
-    with metadata_path.open("r") as handle:
-        return json.load(handle)
-
-
-def _resolve_path(project_root: Path, path_value: str | Path) -> Path:
-    """Resolve relative paths against the project root."""
-
-    path = Path(path_value)
-
-    if path.is_absolute():
-        return path
-
-    return project_root / path
-
-
-def _append_model_type_folder_if_needed(path: Path, model_type) -> Path:
-    """
-    Add the model_type folder unless the path already appears to include it.
-    """
-
-    model_type_folder = model_type.get_folder_name()
-
-    if path.name == model_type_folder:
-        return path
-
-    return path / model_type_folder
 
 
 def _get_underlying_model(model):
@@ -367,17 +299,12 @@ def _validate_explanation_feature_names(explanation, feature_names: Sequence[str
         raise ValueError("SHAP explanation feature names do not match selected feature names.")
 
     values = explanation.values
-
-    if values.ndim == 2:
-        n_explanation_features = values.shape[1]
-    elif values.ndim == 3:
-        n_explanation_features = values.shape[1]
-    else:
+    if values.ndim not in (2, 3):
         raise ValueError(f"Unexpected SHAP values shape: {values.shape}")
 
-    if n_explanation_features != len(feature_names):
+    if values.shape[1] != len(feature_names):
         raise ValueError(
-            f"SHAP values have {n_explanation_features} features, "
+            f"SHAP values have {values.shape[1]} features, "
             f"but feature_names has {len(feature_names)}."
         )
     
@@ -396,7 +323,7 @@ def plot_shap_violin(
 ) -> None:
     """Plot and save the original SHAP violin plot."""
 
-    explanation_to_plot = _select_class_explanation(
+    explanation_to_plot = select_class_explanation(
         explanation=explanation,
         class_index=class_index,
     )
@@ -450,26 +377,6 @@ def plot_shap_violin(
 
     logger.info("Saved SHAP violin plot to %s", save_path)
 
-def _select_class_explanation(explanation, class_index: int = 1):
-    """
-    For binary/multiclass explanations, select one class before plotting.
-    For already-2D explanations, return as-is.
-    """
-
-    if explanation.values.ndim == 2:
-        return explanation
-
-    if explanation.values.ndim == 3:
-        return explanation[:, :, class_index]
-
-    raise ValueError(f"Unexpected SHAP values shape: {explanation.values.shape}")
-
-def _load_shap_explanation(explanation_path: Path):
-    """Load a saved SHAP Explanation object."""
-
-    with explanation_path.open("rb") as handle:
-        return pickle.load(handle)
-    
 def _validate_plot_scope(plot_scope: str) -> None:
     """Validate requested SHAP plotting scope."""
 
@@ -554,21 +461,9 @@ def _plot_saved_shap_explanations(
 ) -> None:
     """Load saved SHAP explanations and create individual and/or consolidated plots."""
 
-    save_results_dir = (
-        _resolve_path(
-            project_root,
-            shap_config.get("save_results_folder", "Results/SHAP_Analysis"),
-        )
-        / model_type.get_folder_name()
-    )
-
-    save_plots_dir = (
-        _resolve_path(
-            project_root,
-            shap_config.get("save_plots_folder", "Results/SHAP_Plots"),
-        )
-        / model_type.get_folder_name()
-    )
+    model_type_folder = model_type.get_folder_name()
+    save_results_dir = Path(project_root) / shap_config.get("save_results_folder", "Results/SHAP_Analysis") / model_type_folder
+    save_plots_dir = Path(project_root) / shap_config.get("save_plots_folder", "Results/SHAP_Plots") / model_type_folder
 
     max_display = shap_config.get("max_display", 20)
     class_index = shap_config.get("class_index", 1)
@@ -592,82 +487,35 @@ def _plot_saved_shap_explanations(
 
         for model_name in models:
             fold_explanations = []
+            plot_targets: list[tuple[object, int | str, str]] = []
 
             for kfold_id in range(num_splits):
                 fold_num = kfold_id + 1
-
                 explanation_path = (
-                    save_results_dir
-                    / model_name
-                    / stream_str
-                    / f"fold_{fold_num}_shap_explanation.pkl"
+                    save_results_dir / model_name / stream_str / f"fold_{fold_num}_shap_explanation.pkl"
                 )
-
                 if not explanation_path.exists():
-                    raise FileNotFoundError(
-                        f"Saved SHAP explanation not found: {explanation_path}"
-                    )
+                    raise FileNotFoundError(f"Saved SHAP explanation not found: {explanation_path}")
 
-                explanation = _load_shap_explanation(explanation_path)
+                with explanation_path.open("rb") as handle:
+                    explanation = pickle.load(handle)
                 fold_explanations.append(explanation)
 
                 if plot_individual_folds:
-                    plot_path = (
-                        save_plots_dir
-                        / model_name
-                        / stream_str
-                        / f"fold_{fold_num}_shap_violin.png"
-                    )
-
-                    plot_shap_violin(
-                        explanation=explanation,
-                        classifier=model_name,
-                        model_type=model_type,
-                        save_path=plot_path,
-                        print_vals=print_vals,
-                        max_display=max_display,
-                        class_index=class_index,
-                        plot_width=shap_config.get("violin_plot_width", 20),
-                        plot_height=shap_config.get("violin_plot_height", 10),
-                        left_margin=shap_config.get("violin_left_margin", 0.42),
-                        right_margin=shap_config.get("violin_right_margin", 0.92),
-                    )
-
-                    if grouped_bar_enabled:
-                        plot_all_grouped_shap_bars(
-                            explanation=explanation,
-                            model_name=model_name,
-                            model_type=model_type,
-                            save_dir=save_plots_dir / model_name / stream_str,
-                            fold_num=fold_num,
-                            plot_types=grouped_bar_config.get("plot_types"),
-                            class_index=class_index,
-                            score_mode=grouped_bar_config.get("score_mode", "sum_abs"),
-                            max_display=grouped_bar_config.get("max_display", 20),
-                            plot_width=grouped_bar_config.get("plot_width", 14),
-                            plot_height=grouped_bar_config.get("plot_height", 8),
-                            left_margin=grouped_bar_config.get("left_margin", 0.35),
-                            right_margin=grouped_bar_config.get("right_margin", 0.95),
-                            log_group_stats=grouped_bar_config.get("log_group_stats", True),
-                        )
+                    plot_targets.append((explanation, fold_num, f"fold_{fold_num}_shap_violin.png"))
 
             if plot_all_folds:
-                consolidated_explanation = _combine_shap_explanations(
-                    fold_explanations
+                plot_targets.append(
+                    (_combine_shap_explanations(fold_explanations), "all_folds", "all_folds_shap_violin.png")
                 )
 
-                consolidated_plot_path = (
-                    save_plots_dir
-                    / model_name
-                    / stream_str
-                    / "all_folds_shap_violin.png"
-                )
-
+            model_plot_dir = save_plots_dir / model_name / stream_str
+            for explanation, fold_tag, violin_filename in plot_targets:
                 plot_shap_violin(
-                    explanation=consolidated_explanation,
+                    explanation=explanation,
                     classifier=model_name,
                     model_type=model_type,
-                    save_path=consolidated_plot_path,
+                    save_path=model_plot_dir / violin_filename,
                     print_vals=print_vals,
                     max_display=max_display,
                     class_index=class_index,
@@ -679,11 +527,11 @@ def _plot_saved_shap_explanations(
 
                 if grouped_bar_enabled:
                     plot_all_grouped_shap_bars(
-                        explanation=consolidated_explanation,
+                        explanation=explanation,
                         model_name=model_name,
                         model_type=model_type,
-                        save_dir=save_plots_dir / model_name / stream_str,
-                        fold_num="all_folds",
+                        save_dir=model_plot_dir,
+                        fold_num=fold_tag,
                         plot_types=grouped_bar_config.get("plot_types"),
                         class_index=class_index,
                         score_mode=grouped_bar_config.get("score_mode", "sum_abs"),

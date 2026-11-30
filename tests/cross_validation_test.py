@@ -21,7 +21,7 @@ from src.modes.cross_validation import (
     _cache_fold_data_for_advanced_models,
     _extract_median_hyperparameters,
 )
-from src.traditional_experiment_utils import apply_imbalance
+from src.experiment_utils import apply_imbalance, compute_classification_metrics
 
 
 class _FastBayesSearchCV:
@@ -77,13 +77,12 @@ def _fast_bayes_search(monkeypatch):
 def _create_factory_with_defaults():
     """Create a ModelFactory that injects default best_params for advanced models."""
     from src.models.model_factory import ModelFactory
-    from src.models.logistic_regression_ts import LogRegTSModel
 
     orig_create = ModelFactory.create_model
 
     def _patched_create(model_name, model_hyperparameters=None):
         model = orig_create(model_name, model_hyperparameters)
-        if isinstance(model, LogRegTSModel):
+        if model.name == "LogRegTS":
             model.best_params = {
                 "baseline_method": 0,
                 "batch_size": 4,
@@ -314,6 +313,13 @@ def test_apply_imbalance_none_returns_inputs_unchanged():
 def test_apply_imbalance_rejects_unknown_type():
     with pytest.raises(ValueError, match="Unsupported imbalance_type"):
         apply_imbalance("cost_function", np.zeros((4, 2)), np.array([0, 0, 1, 1]))
+
+
+def test_compute_classification_metrics_keys_and_values():
+    metrics_out = compute_classification_metrics(np.array([0, 0, 1, 1]), np.array([0, 1, 1, 1]))
+    assert set(metrics_out.keys()) == {"accuracy", "precision", "recall", "f1", "specificity", "g_mean"}
+    assert metrics_out["accuracy"] == pytest.approx(0.75)
+    assert metrics_out["specificity"] == pytest.approx(0.5)
 
 
 def test_cache_fold_data_for_advanced_models_builds_all_requested_folds():

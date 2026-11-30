@@ -55,53 +55,19 @@ PLOT_TITLE_BY_PLOT_TYPE: dict[str, str] = {
 
 
 def create_keyword_dictionaries() -> dict[str, dict[str, str]]:
-    """Create keyword dictionaries used for grouped SHAP bar plots.
-
-    The returned dictionaries map feature-name keywords to display labels.
-    For example, multiple keywords can map to the same display label when they
-    should be grouped together in one bar.
-    """
-
+    """Create keyword dictionaries mapping feature-name keywords to display labels."""
     electrode_names = [
         "F1", "Fz", "F3", "FC3", "FT9", "FC5", "FC1", "C3", "C5",
         "TP9", "CP5", "CP1", "Pz", "P3", "P7", "P5", "P1", "P6",
         "P4", "P8", "TP10", "CP6", "CP2", "Cz", "C4", "T8", "FT10",
         "FC6", "FC2", "AF4", "FC4", "AFz", "O2", "F4", "O1", "T7",
     ]
-
     band_names = ["delta", "theta", "alpha", "beta"]
 
-    channels_dict = {electrode: electrode for electrode in electrode_names}
-    bands_dict = {band: band for band in band_names}
-    baseline_dict = {f"v{idx}": f"v{idx}" for idx in range(9)}
+    channels_dict = {e: e for e in electrode_names}
+    bands_dict = {b: b for b in band_names}
+    channels_bands_dict = {f"{e}_{b}": f"{e}_{b}" for e in electrode_names for b in band_names}
 
-    modalities_dict = {
-        "ECG": "Equivital",
-        "HR": "Equivital",
-        "BR": "Equivital",
-        "Temperature": "Equivital",
-        "HRV": "Equivital",
-        "Equivital": "Equivital",
-        "EEG": "EEG",
-        "Centrifuge": "G-Force",
-        "Pupil": "Eye Tracking",
-        "Participant": "Demographics",
-    }
-
-    channels_bands_dict = {
-        f"{electrode}_{band}": f"{electrode}_{band}"
-        for electrode in electrode_names
-        for band in band_names
-    }
-
-    # This mirrors the old raw_processed plot: individual raw channel groups plus
-    # individual channel-band groups. The name is retained for continuity with
-    # your existing analysis terminology.
-    raw_processed_dict = channels_bands_dict | channels_dict
-
-    # This mirrors the old raw-vs-PSD matching convention. The trailing spaces are
-    # intentional because the older feature names appeared to use them to separate
-    # raw channel names from subsequent feature descriptors.
     raw_vs_psd_dict: dict[str, str] = {}
     for electrode in electrode_names:
         raw_vs_psd_dict[f"{electrode} "] = f"{electrode}_Raw"
@@ -111,10 +77,21 @@ def create_keyword_dictionaries() -> dict[str, dict[str, str]]:
     return {
         "channels": channels_dict,
         "bands": bands_dict,
-        "baseline": baseline_dict,
-        "modalities": modalities_dict,
+        "baseline": {f"v{i}": f"v{i}" for i in range(9)},
+        "modalities": {
+            "ECG": "Equivital",
+            "HR": "Equivital",
+            "BR": "Equivital",
+            "Temperature": "Equivital",
+            "HRV": "Equivital",
+            "Equivital": "Equivital",
+            "EEG": "EEG",
+            "Centrifuge": "G-Force",
+            "Pupil": "Eye Tracking",
+            "Participant": "Demographics",
+        },
         "channels_bands": channels_bands_dict,
-        "raw_processed": raw_processed_dict,
+        "raw_processed": channels_bands_dict | channels_dict,
         "raw_vs_psd": raw_vs_psd_dict,
     }
 
@@ -168,24 +145,14 @@ def get_matching_feature_indices(
     match_prefix: bool = False,
 ) -> list[int]:
     """Find feature indices matching any keyword."""
-
-    matching_indices: set[int] = set()
-
-    for keyword in keywords:
-        keyword_lower = keyword.lower()
-
-        for idx, feature_name in enumerate(feature_names):
-            feature_name_lower = str(feature_name).lower()
-
-            if match_prefix:
-                is_match = feature_name_lower.startswith(keyword_lower)
-            else:
-                is_match = keyword_lower in feature_name_lower
-
-            if is_match:
-                matching_indices.add(idx)
-
-    return sorted(matching_indices)
+    kw_lower = [kw.lower() for kw in keywords]
+    feat_lower = [str(name).lower() for name in feature_names]
+    matcher = str.startswith if match_prefix else (lambda feat, kw: kw in feat)
+    return [
+        idx
+        for idx, feat in enumerate(feat_lower)
+        if any(matcher(feat, kw) for kw in kw_lower)
+    ]
 
 
 def build_grouped_shap_explanation(
@@ -196,75 +163,38 @@ def build_grouped_shap_explanation(
     score_mode: ScoreMode = "sum_abs",
     log_group_stats: bool = True,
 ):
-    """Create a grouped SHAP Explanation object from a keyword map.
-
-    Parameters
-    ----------
-    explanation:
-        Original SHAP explanation. Can be 2D or 3D.
-    keyword_map:
-        Mapping from feature-name keyword to grouped display name.
-    match_prefix:
-        If True, match only when a feature name starts with the keyword. If
-        False, match when the keyword appears anywhere in the feature name.
-    class_index:
-        Class index to plot if the explanation has a class dimension.
-    score_mode:
-        ``"sum_abs"`` groups features by summing absolute SHAP values across all
-        matched features for each sample. This matches your old grouped bar plot.
-        ``"mean_abs"`` normalizes by feature count by averaging absolute SHAP
-        values across matched features for each sample.
-    log_group_stats:
-        If True, log match counts and summary statistics for each group.
-    """
-
+    """Create a grouped SHAP Explanation object from a keyword map."""
     if score_mode not in {"sum_abs", "mean_abs"}:
         raise ValueError("score_mode must be either 'sum_abs' or 'mean_abs'.")
 
-    explanation = select_class_explanation(
-        explanation=explanation,
-        class_index=class_index,
-    )
-
+    explanation = select_class_explanation(explanation=explanation, class_index=class_index)
     if explanation.feature_names is None:
         raise ValueError("SHAP explanation must have feature_names before grouped plotting.")
 
     feature_names = list(explanation.feature_names)
     values = np.asarray(explanation.values)
-
     if values.ndim != 2:
         raise ValueError(f"Grouped plotting requires 2D SHAP values. Got {values.shape}.")
-
     if values.shape[1] != len(feature_names):
         raise ValueError(
-            f"SHAP values have {values.shape[1]} features, "
-            f"but feature_names has {len(feature_names)}."
+            f"SHAP values have {values.shape[1]} features, but feature_names has {len(feature_names)}."
         )
 
     data = getattr(explanation, "data", None)
     data_array = np.asarray(data) if data is not None else None
-    has_compatible_data = (
-        data_array is not None
-        and data_array.ndim == 2
-        and data_array.shape[0] == values.shape[0]
-        and data_array.shape[1] == values.shape[1]
-    )
-
-    unique_display_names = list(dict.fromkeys(keyword_map.values()))
+    has_compatible_data = data_array is not None and data_array.shape == values.shape
 
     grouped_value_columns: list[np.ndarray] = []
     grouped_data_columns: list[np.ndarray] = []
     matched_display_names: list[str] = []
     group_stats: dict[str, dict[str, float | int]] = {}
 
-    for display_name in unique_display_names:
-        keywords = get_keywords_for_display_name(keyword_map, display_name)
+    for display_name in dict.fromkeys(keyword_map.values()):
         matching_indices = get_matching_feature_indices(
             feature_names=feature_names,
-            keywords=keywords,
+            keywords=get_keywords_for_display_name(keyword_map, display_name),
             match_prefix=match_prefix,
         )
-
         if not matching_indices:
             group_stats[display_name] = {"matches": 0}
             continue
@@ -273,14 +203,8 @@ def build_grouped_shap_explanation(
         sum_abs_per_sample = np.sum(abs_values, axis=1)
         mean_abs_per_sample = np.mean(abs_values, axis=1)
 
-        if score_mode == "sum_abs":
-            grouped_values = sum_abs_per_sample
-        else:
-            grouped_values = mean_abs_per_sample
-
-        grouped_value_columns.append(grouped_values)
+        grouped_value_columns.append(sum_abs_per_sample if score_mode == "sum_abs" else mean_abs_per_sample)
         matched_display_names.append(display_name)
-
         if has_compatible_data:
             grouped_data_columns.append(np.mean(data_array[:, matching_indices], axis=1))
 
@@ -300,18 +224,9 @@ def build_grouped_shap_explanation(
         logger.info("No grouped SHAP matches found for the provided keyword map.")
         return None
 
-    grouped_values_matrix = np.column_stack(grouped_value_columns)
-
-    if has_compatible_data and grouped_data_columns:
-        grouped_data_matrix = np.column_stack(grouped_data_columns)
-        return shap.Explanation(
-            values=grouped_values_matrix,
-            data=grouped_data_matrix,
-            feature_names=matched_display_names,
-        )
-
     return shap.Explanation(
-        values=grouped_values_matrix,
+        values=np.column_stack(grouped_value_columns),
+        data=np.column_stack(grouped_data_columns) if has_compatible_data and grouped_data_columns else None,
         feature_names=matched_display_names,
     )
 
@@ -382,48 +297,24 @@ def plot_grouped_shap_bar(
         return None
 
     save_path.parent.mkdir(parents=True, exist_ok=True)
-
     try:
         plt.figure(figsize=(plot_width, plot_height))
-
-        shap.plots.bar(
-            grouped_explanation,
-            max_display=max_display,
-            show=False,
-        )
-
-        fig = plt.gcf()
-        fig.set_size_inches(plot_width, plot_height)
+        shap.plots.bar(grouped_explanation, max_display=max_display, show=False)
+        plt.gcf().set_size_inches(plot_width, plot_height)
 
         ax = plt.gca()
         title = PLOT_TITLE_BY_PLOT_TYPE.get(
-            plot_name,
-            f"Feature Group Importance by {plot_name.replace('_', ' ').title()}",
+            plot_name, f"Feature Group Importance by {plot_name.replace('_', ' ').title()}"
         )
-        ax.set_title(
-            f"{title} - {model_name} {model_type.get_folder_name()}",
-            fontsize=14,
-        )
+        ax.set_title(f"{title} - {model_name} {model_type.get_folder_name()}", fontsize=14)
+        _update_bar_value_labels(ax=ax, grouped_explanation=grouped_explanation, value_format=bar_value_format)
 
-        _update_bar_value_labels(
-            ax=ax,
-            grouped_explanation=grouped_explanation,
-            value_format=bar_value_format,
-        )
-
-        plt.subplots_adjust(
-            left=left_margin,
-            right=right_margin,
-            top=top_margin,
-            bottom=bottom_margin,
-        )
-
+        plt.subplots_adjust(left=left_margin, right=right_margin, top=top_margin, bottom=bottom_margin)
         plt.savefig(save_path, dpi=300, bbox_inches="tight")
         plt.close()
 
         logger.info("Saved grouped SHAP bar plot to %s", save_path)
         return save_path
-
     except Exception as exc:
         logger.warning("Unable to create grouped SHAP bar plot %s: %s", plot_name, exc)
         plt.close()

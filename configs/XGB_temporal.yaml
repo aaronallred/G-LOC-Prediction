@@ -23,6 +23,7 @@ traditional_data_parameters:
   data_rate: 25        # converts horizons (s) to label shifts (samples) for both pipelines
   offset: 0
   time_start: 0
+  standardize_s1: true
 
 
 
@@ -42,7 +43,7 @@ temporal_evaluation:
     enabled: true
     models: [XGB]
     model_type: !ModelType [Complete, Explicit]
-    save_results_folder: Results/XGB_Temporal
+    save_results_folder: Results/XGB_Temporal_ridge
     error_type: range                  # std or range (min-max across folds)
     show_plots: true
 
