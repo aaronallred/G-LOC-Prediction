@@ -279,6 +279,105 @@ impute_phase: pre_feature  # Perform KNN imputation on raw data before feature e
 ```yaml
 output_feature_dtype: float32  # Use 32-bit floating point
 ```
+#### `extended_data`
+
+**Purpose**: Switch the main dataset from the original data to a combined (original + new subjects) dataset.
+
+**Available inputs**: `true` or `false` (default `false`).
+
+- `false` — load `all_trials_25_hz_stacked_null_str_filled.csv` (original data only).
+- `true` — load the file named in `extended_data_filename`.
+
+**Example**:
+
+```yaml
+extended_data: true
+extended_data_filename: new_all_trials_25_hz_stacked_extended_afe.csv
+```
+
+**Constraints**:
+
+- `extended_data_filename` is required when this is `true`; the pipeline raises an error if it is missing or empty.
+- Ignored when `train_data_filename` is set.
+- Turning this on also enables the new-data safeguards described under `exclude_streams` below.
+
+#### `extended_data_filename`
+
+**Purpose**: Name of the CSV (inside `data_path`) that holds the original and new trials stacked together.
+
+**Available inputs**: A filename.
+
+**Required columns**: `trial_id`, `Time (s)`, `condition` (values `N` or `AFE`), `event_validated`, and the feature
+columns for the selected model type. Trial IDs must be `<subject>-<trial>`: original data looks like `05-01`, new
+subjects look like `165-1`.
+
+**Note**: The first time a CSV is loaded it is cached as a `.pkl` next to it, and the cache is **not** refreshed
+automatically. If you regenerate a CSV, delete the matching `.pkl` before running.
+
+#### `train_data_filename`
+
+**Purpose**: Explicitly name the main (training) dataset. Overrides `extended_data` and `extended_data_filename`. Use
+this together with `eval_data_filename`.
+
+**Available inputs**: A filename inside `data_path`, or omit / `null`.
+
+**Example**:
+
+```yaml
+train_data_filename: all_trials_25_hz_downselected.csv
+```
+
+**Constraint**: This must be an original-only file when `eval_data_filename` is set. Pointing it at the combined file
+causes an overlap error.
+
+#### `eval_data_filename`
+
+**Purpose**: Evaluate on a separate file instead of using a random k-fold split. The pipeline appends this file's
+trials to the main dataset, **trains only on the main-dataset trials, and tests only on the trials from this file**.
+
+**Available inputs**: A filename inside `data_path`, or omit / `null` (default) for a normal k-fold split. Use `null`,
+not an empty string.
+
+**Example**:
+
+```yaml
+eval_data_filename: all_new_trials_25_hz_stacked_with_afe.csv
+```
+
+**Behavior**:
+
+- Every fold is identical (train = main dataset, test = evaluation file), so set `num_splits: 1`.
+- Trial IDs in the two files must not overlap. If they do, the run stops with an `Overlap detected` error.
+- Standardization statistics are fit on training windows only.
+- The run prints the train and test trial lists and asserts that no evaluation trial leaked into training.
+- Traditional (non-PyTorch) models only.
+
+#### `exclude_streams`
+
+**Purpose**: Drop features whose name contains any of the listed text. The default use is `["ECG Lead 2"]`, because most
+new sessions were recorded without a second ECG lead and the column is mostly missing.
+
+**Available inputs**: A list of strings. Matching is a case-sensitive substring match against the engineered feature
+names, so `ECG Lead 2` removes every `ECG Lead 2 - Equivital_*` feature. An empty list or an omitted key removes
+nothing.
+
+**Example**:
+
+```yaml
+exclude_streams: [ "ECG Lead 2" ]
+```
+
+**Constraints**:
+
+- Only applied when new data is in use (`extended_data: true` or `eval_data_filename` set). Original-data-only runs
+  ignore it.
+- Traditional models only.
+- When `manual_ablation: false`, matching names are also removed from the cached selected-features list.
+
+**New-data safeguards (automatic)**: when new data is in use, baseline methods `v5`, `v6`, `v7` and `v8` are removed
+from the traditional pipeline. They depend on per-participant baseline files that only cover the original
+participants, and a new subject ID would otherwise fail with a `KeyError`. Runs on new data use baselines `v0`, `v1`
+and `v2`.
 
 ### Advanced Data Parameters
 
@@ -670,13 +769,36 @@ models: [ KNN, RF ]
 
 **Available inputs**: Two-item list `[afe_filter, feature_set]`
 `afe_filter` can be "Complete" (include rows with or without AFE) or "noAFE" (include rows with only no AFE).\
-`feature_set` can be "Explicit" (all streams) or "Implicit" (only passive and unprocessed sensor streams).
+`feature_set` can be "Explicit" (all streams), "Implicit" (only passive and unprocessed sensor streams), or "Common" (only the streams shared by the original and new datasets).
 
 **Example**:
 
 ```yaml
 model_type: [ Complete, Explicit ]
 ```
+
+#### Model type `[Complete, Common]`
+
+**Purpose**: Run the pipeline on only the streams that exist in **both** the original and the new dataset, so the same
+model can be trained or evaluated on either.
+
+**Features used**: ECG Lead 1, ECG Lead 2, heart rate (`HR (bpm)`), the ECG-derived heart rates (`HR_instant`,
+`HR_average`, `HR_w_average`), breathing rate, skin temperature, and centrifuge G magnitude. EEG, eye tracking, strain,
+and demographics are not used.
+
+**Example**:
+
+```yaml
+model_type: !ModelType [ Complete, Common ]
+```
+
+**Constraints**:
+
+- `[Complete, Common]` is the only registered `Common` model type. To add another AFE filter, add an entry to
+  `FEATURE_GROUPS_BY_MODEL_TYPE` in `data_pipeline.py`.
+- `GLOC_Effectiveness_Common.csv` must exist in `data_path`. Its contents are not used as features, but the pipeline
+  checks that the file is present.
+- Use `manual_ablation: true` (see below).
 
 #### `random_seed`
 
@@ -703,6 +825,9 @@ random_seed: 42
 num_splits: 10  # 10-fold cross-validation
 ```
 
+With `eval_data_filename` set, use `num_splits: 1`, since larger values just repeat the same train/test split. Without
+an evaluation file, `num_splits` must be at least 2.
+
 #### `streams`
 
 **Purpose**: List of sensor stream combinations to evaluate.
@@ -723,6 +848,90 @@ streams:
 ```
 
 **Constraints**: Each stream name is validated against the supported label set. Typos are rejected at runtime.
+
+#### `median_hyperparameters_model_type`
+
+**Purpose**: Read hyperparameters from a different model type's cross-validation results than the one being run. This is
+what lets a `Common` model reuse the hyperparameters tuned for `Complete`/`Explicit`.
+
+**Available inputs**: Two-item list using the `!ModelType` tag. Defaults to `model_type` when omitted.
+
+**Example**:
+
+```yaml
+median_hyperparameters_folder: Results/Cross_Validation
+median_hyperparameters_model_type: !ModelType [ Complete, Explicit ]
+model_type: !ModelType [ Complete, Common ]
+```
+
+**Important**: Only the hyperparameter values are reused. Each fold **trains a new model** with those values. The saved
+fitted models from the original cross-validation run are not loaded. The original models rely on features (EEG, eye
+tracking, demographics) that do not exist for the new subjects, so they cannot score the new data as they are.
+
+Data-pipeline settings (window size, stride, baseline methods) come from each model class's own
+`data_pipeline_hyperparameters`.
+
+#### `manual_ablation`
+
+**Purpose**: Choose where the feature list comes from.
+
+**Available inputs**:
+
+- `false` — use the `selected_features` list stored with the cross-validation hyperparameters.
+- `true` — use every feature the requested streams produce.
+
+**Example**:
+
+```yaml
+manual_ablation: true
+```
+
+**Constraint**: Use `true` whenever the feature set differs from the one used in cross-validation (for example
+`Common`). A cached list built from `Complete`/`Explicit` names features that a `Common` run never creates.
+
+#### `class_weight`
+
+**Purpose**: How to handle class imbalance when training each fold.
+
+**Available inputs**: `null` (no adjustment), `balanced`, or a dictionary such as `{0: 1.0, 1: 2.0}`.
+
+**Example**:
+
+```yaml
+class_weight: null
+```
+
+#### Stream matching
+
+Stream names select features by case-insensitive substring match on the feature name:
+
+| Stream        | Matches names containing | Common features it selects                          |
+|---------------|--------------------------|-----------------------------------------------------|
+| `ECG`         | `ecg`                    | ECG Lead 1, ECG Lead 2                              |
+| `HR`          | `hr`                     | HR (bpm), HR_instant, HR_average, HR_w_average, HRV |
+| `BR`          | `br`                     | BR (rpm)                                            |
+| `Temperature` | `temp`, `temperature`    | Skin temperature                                    |
+| `Centrifuge`  | `centrifuge`             | G magnitude                                         |
+
+`ECG` alone does **not** select the heart-rate features. Add `HR` to include them. Aliases: `temp` → `Temperature`,
+`g` / `gforce` / `g force` → `Centrifuge`, `eyetracking` → `Pupil`, `demographic(s)` → `Demographics`.
+
+**Output structure**:
+
+```text
+{save_results_folder}/{model_type}/run_config.yaml
+{save_results_folder}/{model_type}/{model_name}/{stream_group}/summary.json
+{save_results_folder}/{model_type}/{model_name}/{stream_group}/predictions_fold_0.csv
+{save_results_folder}/{model_type}/{model_name}/{stream_group}/predictions_fold_1.csv
+...
+```
+
+`{stream_group}` is the stream names joined with `-`, for example `ECG-BR-Temperature-Centrifuge`. Give every
+configuration its own `save_results_folder`, or a later run will overwrite an earlier run's files.
+
+`predictions_fold_*.csv` is written for traditional models only. Columns: `fold`, `trial_id`, `trial_rank`,
+`trial_length`, `window_idx`, `g_mean`, `y_true`, `y_pred`.
+
 
 ### Mode: Sensor Ablation Review
 
@@ -1401,6 +1610,108 @@ shap_analysis:
   grouped_bar_plots:
     enabled: true
 ```
+### Evaluating on the New Subjects
+
+Two ready-made configurations run the `Common` model type on the original plus new data:
+
+| | `configs/sensor_ablation_extended.yaml` | `configs/sensor_ablation_old_v_new.yaml` |
+|---|---|---|
+| Question answered | How does the `Common` model perform with original and new data pooled? | How well does a model trained on the original data predict GLOC in the new subjects? |
+| Main dataset | `extended_data_filename` (original + new) | `train_data_filename` (original only) |
+| `eval_data_filename` | not set | new subjects only |
+| Split | Stratified 10-fold over windows | Fixed: train = original, test = new |
+| `num_splits` | 10 | 1 |
+| Test set | A random tenth of all windows | Every new-subject window |
+
+Both runs retrain the models with the hyperparameters from `Results/Cross_Validation/Complete_Explicit` (see
+`median_hyperparameters_model_type`). Neither loads a saved fitted model.
+
+**Interpreting the extended run**: windows are 12.5–15 s long and start every 0.25 s, so neighboring windows share
+about 98% of their samples. A random window split therefore places near-copies of every test window in the training
+set, and the scores will be optimistic. Use `sensor_ablation_old_v_new.yaml` for a measure of generalization to
+unseen subjects.
+
+#### Data files
+
+| File (in `data_path`) | Contents |
+|---|---|
+| `all_trials_25_hz_stacked_null_str_filled.csv` | Original dataset, all streams (default main dataset) |
+| `all_trials_25_hz_downselected.csv` | Original data reduced to the streams shared with the new data (training file for the old-vs-new run) |
+| `new_all_trials_25_hz_stacked_extended_afe.csv` | Original + new trials stacked (extended run) |
+| `all_new_trials_25_hz_stacked_with_afe.csv` | New subjects only (evaluation file) |
+| `GLOC_Effectiveness_Common.csv` | Demographics for the `Common` model type (presence check only) |
+
+#### Extended dataset with stratified k-fold (`sensor_ablation_extended.yaml`)
+
+```yaml
+data_path: <path to>/G-LOC-Prediction/data/
+shared_data_parameters:
+  subject_to_analyze: null
+  trial_to_analyze: null
+  analysis_type: 2
+  remove_NaN_trials: false      # keep trials with a missing stream; windows containing NaN are dropped later
+  impute_file_name: imputed_data.pkl
+  save_impute: false
+  load_impute: false
+  impute_phase: none
+  output_feature_dtype: float32
+  extended_data: true           # false = original data only
+  extended_data_filename: new_all_trials_25_hz_stacked_extended_afe.csv
+  exclude_streams: [ "ECG Lead 2" ]   # most new sessions have no second ECG lead
+advanced_data_parameters:
+  n_neighbors: 4
+  baseline_window: 32.5
+  horizon: 0
+traditional_data_parameters:
+  backstep: 0
+  data_rate: 25
+  offset: 0
+  time_start: 0
+  standardize_s1: true
+
+sensor_ablation:
+  training:
+    enabled: true
+    save_results_folder: Results/Sensor_Ablation_extended
+    median_hyperparameters_folder: Results/Cross_Validation
+    median_hyperparameters_model_type: !ModelType [ Complete, Explicit ]
+    models: [ XGB, KNN, RF ]
+    model_type: !ModelType [ Complete, Common ]
+    manual_ablation: true
+    random_seed: 42
+    num_splits: 10
+    class_weight: null
+    streams:
+      - [ ECG, BR, Temperature, Centrifuge ]   # add HR to include HR / HR-derived features
+```
+
+Run it:
+
+```bash
+python -m src.main --config configs/sensor_ablation_extended.yaml
+```
+
+#### Train on original data, evaluate on new subjects (`sensor_ablation_old_v_new.yaml`)
+
+Only the lines below differ from the extended configuration:
+
+```yaml
+shared_data_parameters:
+  train_data_filename: all_trials_25_hz_downselected.csv        # replaces extended_data / extended_data_filename
+  eval_data_filename: all_new_trials_25_hz_stacked_with_afe.csv
+  exclude_streams: [ "ECG Lead 2" ]
+
+sensor_ablation:
+  training:
+    save_results_folder: Results/Sensor_Ablation_old_v_new
+    num_splits: 1
+```
+
+Run it:
+
+```bash
+python -m src.main --config configs/sensor_ablation_old_v_new.yaml
+```
 
 ### Complete Example
 
@@ -1499,6 +1810,20 @@ multiple modes but selectively enable/disable them without editing the entire co
 - The pipeline installs cuML acceleration after config parsing, so RAPIDS dependencies from `environment.yaml` are
   required for GPU acceleration. If no GPU is available or cuML fails to import, then the package will revert to using
   the CPU.
+
+### Troubleshooting New-Data Runs
+
+- **`No predictions_fold_*.csv files found`**: The path is wrong or starts with `/`. Run from the repository root with a
+  relative path such as `Results/Sensor_Ablation_extended`, and confirm the run finished.
+- **`Overlap detected between evaluation and GLOC data`**: The main dataset already contains the evaluation subjects.
+  Set `train_data_filename` to an original-only file and remove `extended_data`.
+- **`extended_data is true but the filename is missing`**: Add `extended_data_filename`, or set `extended_data: false`.
+- **Results unchanged after regenerating a CSV**: The cached `.pkl` next to the CSV is stale. Delete it and rerun.
+- **`KeyError` on a feature name with `manual_ablation: false`**: The cached feature list names features this model type
+  never creates. Set `manual_ablation: true`.
+- **`Stream filtering removed all selected features`**: None of the listed streams match any feature name. See the
+  stream matching table.
+- **A second run overwrote the first run's files**: Both configurations share a `save_results_folder`. Give each its own.
 
 ---
 
