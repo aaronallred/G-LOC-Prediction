@@ -22,6 +22,7 @@ from src.Data_Pipeline.imputation_config import ImputePhase
 from src.model_type import ModelType
 from src.models.base import BaseModel
 from src.models.model_factory import ModelFactory
+from src.prediction_plots import tracking
 
 logger = logging.getLogger(__name__)
 # Keep path resolution behavior consistent with the original module location
@@ -1798,22 +1799,16 @@ class TraditionalDataPipeline(BaseGLOCDataPipeline):
 		)
 
 		# Fold split on the windowed labels (deterministic given random_seed).
-		extended_test_on = self.config.get("shared_data_parameters", {}).get("extended_test_on", "new")
-
 		if eval_data_filename:
 			train_mask_pre = ~np.isin(_trial_id_pre, list(eval_trial_ids))
 		elif extended_data:
-			if extended_test_on not in ("new", "all"):
-				raise ValueError(f"extended_test_on must be 'new' or 'all', got {extended_test_on!r}")
 			skf = StratifiedGroupKFold(n_splits=num_splits, shuffle=True, random_state=self.random_seed)
 			y_flat = _y_pre.ravel().astype(int)
 			old_max_subject = max(self._EEG_PARTICIPANT_TRIALS)
 			subject_pre = np.array([int(str(t).split("-")[0]) for t in _trial_id_pre])
 			is_new_pre = subject_pre > old_max_subject
-
-			# Which windows may be chosen as test: new trials only, or old + new
-			pool_mask = is_new_pre.copy() if extended_test_on == "new" else np.ones_like(is_new_pre)
-
+			# Any trial (old or new) can be test. Trials that can't survive NaN removal are excluded below.
+			pool_mask = np.ones(_y_pre.shape[0], dtype=bool)
 			# when ECG Lead 2 is included, ~88% of new trials have it entirely NaN, and
 			# those lose every window in _process_NaN_temporal. Only let trials that can
 			# survive be chosen as test, so the test fold is never empty.
@@ -1828,28 +1823,43 @@ class TraditionalDataPipeline(BaseGLOCDataPipeline):
 					if not np.isnan(arr[:, ~dead_cols]).all(axis=0).any()
 				]
 				pool_mask &= np.isin(_trial_id_pre, usable)
-				n_usable_new = len({str(t) for t in _trial_id_pre[pool_mask & is_new_pre]})
-				print(f"Usable new trials (have Lead 2): {n_usable_new}")
-
+			print(
+				f"Usable trials (have Lead 2): "
+				f"{len({str(t) for t in _trial_id_pre[pool_mask & ~is_new_pre]})} old, "
+				f"{len({str(t) for t in _trial_id_pre[pool_mask & is_new_pre]})} new"
+			)
 			pool = np.flatnonzero(pool_mask)
 			if pool.size == 0:
-				raise ValueError("No usable trials found for extended_data=True. Check your trial IDs / excluded streams.")
+				raise ValueError(
+					"No usable trials found for extended_data=True. Check your trial IDs / excluded streams."
+				)
 			n_groups = len({str(t) for t in _trial_id_pre[pool]})
 			if n_groups < num_splits:
 				raise ValueError(
-					f"Only {n_groups} usable trials in the test pool ({extended_test_on}) but num_splits={num_splits}. "
+					f"Only {n_groups} usable trials but num_splits={num_splits}. "
 					f"Lower num_splits to {n_groups} or fewer."
 				)
-
+			# Stratify on GLOC and old/new, so each fold's test set gets a similar mix of both
+			strat_labels = y_flat + 2 * is_new_pre.astype(int)
 			_train_idx_pre, _test_idx_pre = next(
-				islice(skf.split(pool, y_flat[pool], groups=_trial_id_pre[pool]), kfold_id, kfold_id + 1)
+				islice(
+					skf.split(pool, strat_labels[pool], groups=_trial_id_pre[pool]),
+					kfold_id,
+					kfold_id + 1,
+				)
 			)
 			# Everything is train (including trials outside the pool) except this fold's test trials
 			train_mask_pre = np.ones(_y_pre.shape[0], dtype=bool)
 			train_mask_pre[pool[_test_idx_pre]] = False
 			assert train_mask_pre[~pool_mask].all(), "trials outside the test pool must all be train"
+			test_old = len({str(t) for t in _trial_id_pre[~train_mask_pre & ~is_new_pre]})
+			test_new = len({str(t) for t in _trial_id_pre[~train_mask_pre & is_new_pre]})
+			print(f"Fold {kfold_id}: test trials = {test_old} old, {test_new} new")
+			if test_old == 0 or test_new == 0:
+				logger.warning("Fold %d test set has no %s trials.", kfold_id, "old" if test_old == 0 else "new")
 		else:
 			from sklearn.model_selection import StratifiedKFold
+
 			skf = StratifiedKFold(n_splits=num_splits, shuffle=True, random_state=self.random_seed)
 			_train_idx_pre, _test_idx_pre = next(
 				islice(skf.split(_y_pre, _y_pre.ravel()), kfold_id, kfold_id + 1)
@@ -1953,17 +1963,8 @@ class TraditionalDataPipeline(BaseGLOCDataPipeline):
 				logger.info("[%s] trial %s: %d windows, %d with NaN, mostly-NaN cols: %s",
 							tag, t, n_win, rows_with_nan, bad_cols[:5])
 		subject_pre = np.array([int(str(t).split("-")[0]) for t in _trial_id_pre])
-		is_new = subject_pre > max(self._EEG_PARTICIPANT_TRIALS)
 		nan_mask = np.isnan(gloc_data_all_features_numpy)
 
-		for label, rows in (("OLD", ~is_new), ("NEW", is_new)):
-			if not rows.any():
-				continue
-			frac = nan_mask[rows].mean(axis=0)
-			print(f"[{label}] windows={int(rows.sum())}, with any NaN={int(nan_mask[rows].any(axis=1).sum())}")
-			for i in np.argsort(-frac)[:15]:
-				if frac[i] > 0:
-					print(f"    {frac[i]:.3f}  {select_features[i]}")
 		logger.info("Processing NaN values temporally")
 		gloc_labels_numpy, gloc_data_all_features_numpy, features["All"], _removed_ind = (
 			self._process_NaN_temporal(
@@ -1999,79 +2000,22 @@ class TraditionalDataPipeline(BaseGLOCDataPipeline):
 				f"NaN processing (train={train_idx.size}, test={test_idx.size})."
 			)
 
-		trial_post = _trial_id_pre[survivor_mask_pre]
-		y_post = _y_pre.ravel()[survivor_mask_pre]
-		win_post = pd.Series(_trial_id_pre).groupby(_trial_id_pre, sort=False).cumcount().to_numpy()[survivor_mask_pre]
-		old_max_subject = max(self._EEG_PARTICIPANT_TRIALS)
-		subject_post = np.array([int(str(t).split("-")[0]) for t in trial_post])
-		train_trials = set(trial_post[train_idx])
-		test_trials = set(trial_post[test_idx])
-		if extended_data and not eval_data_filename and extended_test_on == "new":
-			old_in_test = sorted(
-				t for t in test_trials if int(str(t).split("-")[0]) <= old_max_subject
-			)
-			assert not old_in_test, f"Extended data split has old subjects in test: {old_in_test}"
+		# Prediction-plot bookkeeping (all logic lives in src/prediction_plots/tracking.py)
+		self.last_split_metadata = tracking.build_split_metadata(
+			_trial_id_pre, survivor_mask_pre, test_idx, g_mean_pre
+		)
 		if eval_data_filename or extended_data:
-			split_report = pd.DataFrame({
-				"trial": trial_post.astype(str),
-				"subject": subject_post,
-				"is_new": subject_post > old_max_subject,
-				"window_in_trial": win_post,
-				"window_time_s": time_start + win_post * stride,
-				"split": np.where(train_mask_post, "train", "test"),
-				"GLOC": (y_post > 0).astype(int),
-				"test_row": -1,
-			})
-			split_report.loc[test_idx, "test_row"] = np.arange(len(test_idx))
-			summary = (
-				split_report.groupby(["trial", "split"])
-				.agg(n_windows=("GLOC", "size"), n_gloc=("GLOC", "sum"))
-				.unstack(fill_value=0)
+			tracking.write_split_report(
+				Path(_resolve_from_source_dir(
+					self.config.get("sensor_ablation", {}).get("training", {}).get("save_results_folder", "Results")
+				)) / "split_reports",
+				classifier_type, kfold_id, _trial_id_pre, _y_pre, survivor_mask_pre,
+				train_mask_post, test_idx, time_start, stride, max(self._EEG_PARTICIPANT_TRIALS),
 			)
-			print(f"Test trials ({len(test_trials)}): {sorted(test_trials)}")
-			print(summary.to_string())
-			print(
-				f"Test windows: {len(test_idx)} ({int(y_post[test_idx].sum())} GLOC) | "
-				f"Train windows: {len(train_idx)} ({int(y_post[train_idx].sum())} GLOC)"
-			)
-			out_dir = Path(_resolve_from_source_dir(
-				self.config.get("sensor_ablation", {}).get("training", {}).get("save_results_folder", "Results")
-			)) / "split_reports"
-			out_dir.mkdir(parents=True, exist_ok=True)
-			split_report.to_csv(out_dir / f"{classifier_type}_fold{kfold_id}.csv", index=False)
-
-			# if overlap:
-			# 		print(f"WARNING: Overlap detected between train and test trials: {sorted(overlap)}")
-			
-			#summary = (split_report.groupby(["trial", "split"]).agg(n_windows=("gloc", "sum")).unstack(fill_value=0))
-			#print(summary.to_string())
-			#print(f"Test windows: {len(test_idx)} ({int(y_post[test_idx].sum())} GLOC) | " 
-			#      f"Train windows: {len(train_idx)} ({int(y_post[train_idx].sum())} GLOC)")
-			#assert not np.isin(trial_post[train_idx], eval_list).any(), "eval trials leaked into train"
-			#assert np.isin(trial_post[test_idx], eval_list).all(), "non-eval trials in test"
-			#assert train_trials.isdisjoint(test_trials), "train and test trials overlap"
-			
-			#print(f"Eval trials: {eval_data['trial_id'].nunique()} -> {sorted(eval_data['trial_id'].unique())}")
-
-		window_idx_pre = pd.Series(_trial_id_pre).groupby(_trial_id_pre, sort=False).cumcount().to_numpy()
-		trial_names, trial_counts = np.unique(_trial_id_pre.astype(str), return_counts=True)
-		self.last_split_metadata = {
-			"test_trial_id": trial_post[test_idx],
-			"test_window_idx": window_idx_pre[survivor_mask_pre][test_idx],
-			"test_g_mean": g_mean_pre[survivor_mask_pre][test_idx],
-			"trial_order": [str(t) for t in pd.unique(_trial_id_pre)],
-			"trial_lengths": dict(zip(trial_names, trial_counts.astype(int))),
-		}
 		X_train = gloc_data_all_features_numpy[train_idx]
 		X_test = gloc_data_all_features_numpy[test_idx]
 		y_train = gloc_labels_numpy[train_idx]
 		y_test = gloc_labels_numpy[test_idx]
-
-		test_df = pd.DataFrame(X_test, columns=select_features)
-		test_df.insert(0, "y", y_test)
-		test_df.insert(0, "window_idx", window_idx_pre[survivor_mask_pre][test_idx])
-		test_df.insert(0, "trial_id", trial_post[test_idx])
-		test_df.to_csv(f"split_debug_test_fold{kfold_id}.csv", index=False)
 		############################################# PREDICTION HORIZONS #############################################
 		# Window one label set per horizon (from the unshifted labels) and split it with the same train/test rows as X
 		if horizons is not None:
@@ -2233,15 +2177,6 @@ class TraditionalDataPipeline(BaseGLOCDataPipeline):
 				baseline_methods_to_use = self.BASELINING_CHARACTERISTICS_BY_MODEL_TYPE["Complete"]
 
 		return feature_groups_to_analyze, baseline_methods_to_use
-
-	@staticmethod
-	def _find_g_column_index(names: list[str]) -> int | None:
-		if "magnitude - Centrifuge" in names:
-			return names.index("magnitude - Centrifuge")
-		for i, name in enumerate(names):
-			if name.startswith("magnitude - Centrifuge"):
-				return i
-		return None 
 	
 	def _gen_windowed_label_metadata(
 		self,
@@ -2255,7 +2190,7 @@ class TraditionalDataPipeline(BaseGLOCDataPipeline):
 		time_column: np.ndarray,
 		combined_baseline_names: list[str],
 		output_feature_dtype: np.dtype = np.dtype(np.float32),
-	) -> tuple[np.ndarray, np.ndarray]:
+	) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
 		"""Pre-pass: produce row-major windowed GLOC labels and trial-id rows.
 
 		Mirrors exactly the row ordering used by ``_feature_generation`` (via
@@ -2281,23 +2216,20 @@ class TraditionalDataPipeline(BaseGLOCDataPipeline):
 				combined_baseline_names,
 			)
 		)
-		g_idx = self._find_g_column_index(combined_baseline_names)
 		trial_ids_in_order = list(gloc_window.keys())
 		total_rows = int(sum(int(number_windows[t]) for t in trial_ids_in_order))
 		y_gloc_labels = np.zeros((total_rows, 1), dtype=output_feature_dtype)
 		trial_id_per_row = np.empty(total_rows, dtype=object)
-		g_mean_per_row = np.full(total_rows, np.nan, dtype=np.float32)
 		idx = 0
 		for t in trial_ids_in_order:
 			n = int(number_windows[t])
 			y_gloc_labels[idx : idx + n, :] = gloc_window[t].astype(output_feature_dtype)
 			trial_id_per_row[idx : idx + n] = t
-			if g_idx is not None:
-				g_mean_per_row[idx : idx + n] = _mean_raw[t][:, g_idx]
 			idx += n
 
-		return y_gloc_labels, trial_id_per_row, g_mean_per_row
-
+		# Only the G column is kept from the window means (used by the prediction plots)
+		return y_gloc_labels, trial_id_per_row, tracking.g_mean_per_row(_mean_raw, combined_baseline_names)
+	
 	def _window_labels_only(
 			self,
 			time_start: float,

@@ -8,7 +8,7 @@ from imblearn.metrics import geometric_mean_score
 from sklearn import metrics
 
 from src.Data_Pipeline.data_pipeline import DataPipeline
-from src.prediction_plots.prediction_plots import save_fold_predictions
+from src.prediction_plots.tracking import save_fold_predictions
 from src.advanced_experiment_utils import (
     baseline_down_select,
     get_advanced_predictions_and_targets,
