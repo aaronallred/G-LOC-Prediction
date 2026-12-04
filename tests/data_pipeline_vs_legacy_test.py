@@ -1,13 +1,18 @@
 import pytest
 
-from src.models.model_factory import ModelFactory
+from src.models.extreme_gradient_boosting import ExtremeGradientBoostingModel
+from src.models.k_nearest_neighbors import KNearestNeighborsModel
+from src.models.linear_discriminant_analysis import LinearDiscriminantAnalysisModel
+from src.models.logistic_regression import LogisticRegressionModel
+from src.models.random_forest import RandomForestModel
+from src.models.support_vector_machine import SupportVectorMachineModel
 
 
 @pytest.mark.parametrize(
-    "model_name, expected_hyperparameters",
+    "model_cls, expected_hyperparameters",
     [
         (
-            "LogReg",
+            LogisticRegressionModel,
             {
                 "baseline_window": 5,
                 "window_size": 12.5,
@@ -18,7 +23,7 @@ from src.models.model_factory import ModelFactory
             },
         ),
         (
-            "RF",
+            RandomForestModel,
             {
                 "baseline_window": 18.75,
                 "window_size": 7.5,
@@ -29,7 +34,7 @@ from src.models.model_factory import ModelFactory
             },
         ),
         (
-            "LDA",
+            LinearDiscriminantAnalysisModel,
             {
                 "baseline_window": 46.25,
                 "window_size": 15,
@@ -40,7 +45,7 @@ from src.models.model_factory import ModelFactory
             },
         ),
         (
-            "SVM",
+            SupportVectorMachineModel,
             {
                 "baseline_window": 32.5,
                 "window_size": 15,
@@ -51,7 +56,7 @@ from src.models.model_factory import ModelFactory
             },
         ),
         (
-            "EGB",
+            ExtremeGradientBoostingModel,
             {
                 "baseline_window": 46.25,
                 "window_size": 12.5,
@@ -62,7 +67,7 @@ from src.models.model_factory import ModelFactory
             },
         ),
         (
-            "KNN",
+            KNearestNeighborsModel,
             {
                 "baseline_window": 32.5,
                 "window_size": 15,
@@ -74,6 +79,6 @@ from src.models.model_factory import ModelFactory
         ),
     ],
 )
-def test_traditional_models_expose_legacy_hyperparameters(model_name, expected_hyperparameters):
-    model = ModelFactory.create_model(model_name)
+def test_traditional_models_expose_legacy_hyperparameters(model_cls, expected_hyperparameters):
+    model = model_cls()
     assert model.data_pipeline_hyperparameters == expected_hyperparameters

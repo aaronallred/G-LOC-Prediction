@@ -2,6 +2,12 @@
 data_path: ./data/
 main_data_file: all_trials_25_hz_stacked_null_str_filled_reduced.csv
 
+runtime:
+  device: cuda
+  require_gpu: true
+  enable_cuml: true
+  timing_output: Results/XGB_CV_timing.json
+
 shared_data_parameters:
   subject_to_analyze: null
   trial_to_analyze: null
@@ -23,7 +29,6 @@ traditional_data_parameters:
   data_rate: 25
   offset: 0
   time_start: 0
-  standardize_s1: true
 
 cross_validation:
   enabled: true
@@ -36,6 +41,7 @@ cross_validation:
   traditional_hpo:
     n_iter: 30
     cv: 3
+    n_jobs: 1
     scoring: f1
   advanced_hpo:
     use_sampler: false

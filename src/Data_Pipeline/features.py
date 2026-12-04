@@ -1,16 +1,7 @@
-from __future__ import annotations
-
-import logging
-import warnings
-from collections.abc import Sequence
-from typing import Any
-
-import numpy as np
+from abc import ABC, abstractmethod
 import pandas as pd
-
-from src.model_type import ModelType
-
-logger = logging.getLogger(__name__)
+import numpy as np
+import warnings
 
 EVENT_COL = "event"
 EVENT_VALIDATED_COL = "event_validated"
@@ -24,47 +15,8 @@ BASELINE_G = 1.2
 
 PARTICIPANT_LIST = [
     "01", "02", "03", "04", "05", "06", "07",
-    "08", "09", "10", "11", "12", "13",
+    "08", "09", "10", "11", "12", "13"
 ]
-
-FEATURE_GROUPS_BY_MODEL_TYPE: dict[ModelType, tuple[str, ...]] = {
-    ModelType("noAFE", "Explicit"): (
-        "ECG",
-        "BR",
-        "temp",
-        "eyetracking",
-        "G",
-        "rawEEG",
-        "processedEEG",
-        "strain",
-        "demographics",
-    ),
-    ModelType("noAFE", "Implicit"): ("ECG", "BR", "temp", "eyetracking", "rawEEG"),
-    ModelType("Complete", "Explicit"): (
-        "ECG",
-        "BR",
-        "temp",
-        "eyetracking",
-        "G",
-        "rawEEG",
-        "processedEEG",
-        "strain",
-        "demographics",
-    ),
-    ModelType("Complete", "Implicit"): ("ECG", "BR", "temp", "eyetracking", "rawEEG"),
-}
-
-RAW_EEG_SHARED = (
-    "Fz", "F3", "C3", "C4", "CP1", "CP2", "T8", "TP9", "TP10", "P7", "P8",
-)
-RAW_EEG_AFE = ("F4", "T7", "O1", "O2")
-RAW_EEG_NON_AFE = (
-    "F1", "AFz", "AF4", "FT9", "FT10", "FC5", "FC3", "FC1", "FC2", "FC4", "FC6",
-    "C5", "Cz", "CP5", "CP6", "P5", "P3", "P1", "Pz", "P4", "P6",
-)
-RAW_EEG_CHANNELS = (RAW_EEG_NON_AFE[0], *RAW_EEG_SHARED, *RAW_EEG_NON_AFE[1:])
-
-_EEG_BANDS = ("delta", "theta", "alpha", "beta")
 
 DEMOGRAPHIC_SOURCE_COLUMNS = [
     "Gender code [1/0]", "Age [yr]", "height [m]", "weight (kg)",
@@ -82,7 +34,7 @@ DEMOGRAPHIC_SOURCE_COLUMNS = [
     "thigh avg", "calf avg", "bicep flex avg", "bicep relax avg",
     "avg (N) flexion", "avg (N) extens", "avg (N) Rt. Rot",
     "avg (N) left rot", "avg (N) left lat flex", "avg (N) rt lat flex",
-    "pred. Vo2",
+    "pred. Vo2"
 ]
 
 DEMOGRAPHIC_NAMES = [
@@ -106,7 +58,7 @@ DEMOGRAPHIC_NAMES = [
     "participant_biceps_girth_relax", "participant_neck_flexion",
     "participant_neck_extension", "participant_neck_right_rotation", "participant_neck_left_rotation",
     "participant_neck_left_lat_flex", "participant_neck_right_lat_flex",
-    "participant_pred_vo2",
+    "participant_pred_vo2"
 ]
 
 STRAIN_RULES = [
@@ -128,235 +80,338 @@ STRAIN_RULES = [
 
 END_GOR_ONLY_TRIALS = ["06-06"]
 
-_STATIC_FEATURE_GROUPS: dict[str, tuple[str, ...]] = {
-    "ECG": (
-        "HR (bpm) - Equivital",
-        "ECG Lead 1 - Equivital",
-        "ECG Lead 2 - Equivital",
-        "HR_instant - Equivital",
-        "HR_average - Equivital",
-        "HR_w_average - Equivital",
-    ),
-    "BR": ("BR (rpm) - Equivital",),
-    "temp": ("Skin Temperature - IR Thermometer (°C) - Equivital",),
-    "eyetracking": (
-        "Pupil position left X [HUCS mm] - Tobii",
-        "Pupil position left Y [HUCS mm] - Tobii",
-        "Pupil position left Z [HUCS mm] - Tobii",
-        "Pupil position right X [HUCS mm] - Tobii",
-        "Pupil position right Y [HUCS mm] - Tobii",
-        "Pupil position right Z [HUCS mm] - Tobii",
-        "Pupil diameter left [mm] - Tobii",
-        "Pupil diameter right [mm] - Tobii",
-        "Pupil Difference [mm]",
-    ),
-    "G": ("magnitude - Centrifuge",),
-    "cognitive": (
-        "deviation - Cog",
-        "RespTime - Cog",
-        "Correct - Cog",
-        "joystickPosMag - Cog",
-        "joystickVelMag - Cog",
-    ),
-}
+class BaseFeatureGroup(ABC):
+    """Interface for all feature groups."""
 
-_IMPLICIT_WARNING_MESSAGES: dict[str, str] = {
-    "G": "G cannot be used as a feature in implicit models. Feature removed.",
-    "strain": "Strain cannot be used as a feature in implicit models. Feature removed.",
-    "demographics": "Demographics cannot be used as features in implicit models. Features removed.",
-}
+    @abstractmethod
+    def get_feature_names(self, model_type):
+        """Returns the list of feature names for the given model type."""
+        pass
 
-_ALL_FEATURE_GROUPS = frozenset(
-    (*_STATIC_FEATURE_GROUPS, "rawEEG", "processedEEG", "strain", "demographics")
-)
-
-
-def _eeg_channels_for(model_type: ModelType) -> tuple[str, ...]:
-    if model_type.afe_filter == "AFE":
-        return RAW_EEG_SHARED + RAW_EEG_AFE
-    if model_type.afe_filter == "noAFE":
-        return RAW_EEG_SHARED + RAW_EEG_NON_AFE
-    return RAW_EEG_SHARED
-
-
-def get_feature_names(group_name: str, model_type: ModelType) -> list[str]:
-    """Return raw feature column names for a feature group and model type."""
-    if group_name not in _ALL_FEATURE_GROUPS:
-        raise ValueError(f"Unknown feature group: {group_name!r}")
-
-    if model_type.feature_set == "Implicit" and group_name in _IMPLICIT_WARNING_MESSAGES:
-        warnings.warn(_IMPLICIT_WARNING_MESSAGES[group_name], stacklevel=2)
-        return []
-
-    if group_name in _STATIC_FEATURE_GROUPS:
-        return list(_STATIC_FEATURE_GROUPS[group_name])
-    if group_name == "rawEEG":
-        return [f"{ch} - EEG" for ch in _eeg_channels_for(model_type)]
-    if group_name == "processedEEG":
+    def process(self, df, file_paths): 
+        """
+        Optional: Perform specific manipulations of features in the dataframe.
+        Default implementation does nothing.
+        Override in subclasses if needed.
+        """
+        return df
+    
+# Concrete Implementations
+class ECGGroup(BaseFeatureGroup):
+    def get_feature_names(self, model_type):
+        return ["HR (bpm) - Equivital", "ECG Lead 1 - Equivital", "ECG Lead 2 - Equivital", "HR_instant - Equivital","HR_average - Equivital", "HR_w_average - Equivital"]
+    
+class BRGroup(BaseFeatureGroup):
+    def get_feature_names(self, model_type):
+        return ["BR (rpm) - Equivital"]
+    
+class TempGroup(BaseFeatureGroup):
+    def get_feature_names(self, model_type):
+        return ["Skin Temperature - IR Thermometer (°C) - Equivital"]
+    
+class EyeTrackingGroup(BaseFeatureGroup):
+    def get_feature_names(self, model_type):
         return [
-            f"{ch}_{band} - EEG"
-            for ch in _eeg_channels_for(model_type)
-            for band in _EEG_BANDS
+            "Pupil position left X [HUCS mm] - Tobii", 
+            "Pupil position left Y [HUCS mm] - Tobii", 
+            "Pupil position left Z [HUCS mm] - Tobii",
+            "Pupil position right X [HUCS mm] - Tobii", 
+            "Pupil position right Y [HUCS mm] - Tobii", 
+            "Pupil position right Z [HUCS mm] - Tobii",
+            "Pupil diameter left [mm] - Tobii", 
+            "Pupil diameter right [mm] - Tobii", 
+            "Pupil Difference [mm]"
         ]
-    if group_name == "strain":
+    
+    def process(self, df, file_paths):
+        # Pupil Difference
+        pupil_difference = df["Pupil diameter left [mm] - Tobii"] - df["Pupil diameter right [mm] - Tobii"]
+        df["Pupil Difference [mm]"] = pupil_difference
+
+        return df
+
+class GGroup(BaseFeatureGroup):
+    def get_feature_names(self, model_type):
+        if model_type.feature_set == "Implicit":
+            # output warning message for implicit vs. explicit models
+            warnings.warn("G cannot be used as a feature in implicit models. Feature removed.", stacklevel=2)
+
+            return []
+        
+        return ["magnitude - Centrifuge"]
+
+    def process(self, df, file_paths):
+        # Process magnitude Centrifuge column to include 1.2g instead of NaN
+        df[MAGNITUDE_COL] = df[MAGNITUDE_COL].fillna(BASELINE_G)
+
+        return df
+    
+class CognitiveGroup(BaseFeatureGroup):
+    def get_feature_names(self, model_type):
+        return ["deviation - Cog", "RespTime - Cog", "Correct - Cog", "joystickPosMag - Cog", "joystickVelMag - Cog"]
+    
+    def process(self, df, file_paths):
+        # Adjust columns of data frame for feature
+        df["Correct - Cog"] = df["Correct - Cog"].replace({
+            "correct": 1,
+            "no response": 0,
+            "incorrect": -1,
+            "NO VALUE": np.nan
+        })
+
+        # Output warning message for fnirs
+        warnings.warn("Per information from Chris on 03/12/25, Cognitive data only collected right before and right after ROR.", stacklevel=2)
+        # Note post 3/12 meeting: the target is stationary, while the participant moves the tracker
+        # so this metric no longer makes sense
+
+        return df
+
+class RawEEGGroup(BaseFeatureGroup):
+    _SEPARATED_FEATURES = {
+        "Shared": [
+            "Fz - EEG", "F3 - EEG", "C3 - EEG", "C4 - EEG", "CP1 - EEG",
+            "CP2 - EEG", "T8 - EEG", "TP9 - EEG", "TP10 - EEG", "P7 - EEG", "P8 - EEG"
+        ],
+        "AFE Only": ["F4 - EEG", "T7 - EEG", "O1 - EEG", "O2 - EEG"],
+        "Non-AFE Only": [
+            "F1 - EEG", "AFz - EEG", "AF4 - EEG", "FT9 - EEG", "FT10 - EEG", "FC5 - EEG",
+            "FC3 - EEG", "FC1 - EEG", "FC2 - EEG", "FC4 - EEG", "FC6 - EEG", "C5 - EEG",
+            "Cz - EEG", "CP5 - EEG", "CP6 - EEG", "P5 - EEG", "P3 - EEG", "P1 - EEG",
+            "Pz - EEG", "P4 - EEG", "P6 - EEG"
+        ],
+    }
+
+    def get_feature_names(self, model_type):
+        raw_eeg_features = self._SEPARATED_FEATURES
+
+        # Pull condition-specific EEG streams
+        if model_type.afe_filter == "AFE":
+            return raw_eeg_features["Shared"] + raw_eeg_features["AFE Only"]
+        elif model_type.afe_filter == "noAFE":
+            return raw_eeg_features["Shared"] + raw_eeg_features["Non-AFE Only"]
+        else: # Use shared features only
+            return raw_eeg_features["Shared"]
+
+    @staticmethod
+    def get_separated_feature_names():
+        return RawEEGGroup._SEPARATED_FEATURES
+
+class ProcessedEEGGroup(BaseFeatureGroup):
+    _SEPARATED_FEATURES = {
+        "Shared": [
+            "Fz_delta - EEG", "Fz_theta - EEG", "Fz_alpha - EEG", "Fz_beta - EEG",
+            "F3_delta - EEG", "F3_theta - EEG", "F3_alpha - EEG", "F3_beta - EEG",
+            "C3_delta - EEG", "C3_theta - EEG", "C3_alpha - EEG", "C3_beta - EEG",
+            "C4_delta - EEG", "C4_theta - EEG", "C4_alpha - EEG", "C4_beta - EEG",
+            "CP1_delta - EEG", "CP1_theta - EEG", "CP1_alpha - EEG", "CP1_beta - EEG",
+            "CP2_delta - EEG", "CP2_theta - EEG", "CP2_alpha - EEG", "CP2_beta - EEG",
+            "T8_delta - EEG", "T8_theta - EEG", "T8_alpha - EEG", "T8_beta - EEG",
+            "TP9_delta - EEG", "TP9_theta - EEG", "TP9_alpha - EEG", "TP9_beta - EEG",
+            "TP10_delta - EEG", "TP10_theta - EEG", "TP10_alpha - EEG", "TP10_beta - EEG",
+            "P7_delta - EEG", "P7_theta - EEG", "P7_alpha - EEG", "P7_beta - EEG",
+            "P8_delta - EEG", "P8_theta - EEG", "P8_alpha - EEG", "P8_beta - EEG"
+        ],
+        "AFE Only": [
+            "F4_delta - EEG", "F4_theta - EEG", "F4_alpha - EEG", "F4_beta - EEG",
+            "T7_delta - EEG", "T7_theta - EEG", "T7_alpha - EEG", "T7_beta - EEG",
+            "O1_delta - EEG", "O1_theta - EEG", "O1_alpha - EEG", "O1_beta - EEG",
+            "O2_delta - EEG", "O2_theta - EEG", "O2_alpha - EEG", "O2_beta - EEG"
+        ],
+        "Non-AFE Only": [
+            "F1_delta - EEG", "F1_theta - EEG", "F1_alpha - EEG", "F1_beta - EEG",
+            "AFz_delta - EEG", "AFz_theta - EEG", "AFz_alpha - EEG", "AFz_beta - EEG",
+            "AF4_delta - EEG", "AF4_theta - EEG", "AF4_alpha - EEG", "AF4_beta - EEG",
+            "FT9_delta - EEG", "FT9_theta - EEG", "FT9_alpha - EEG", "FT9_beta - EEG",
+            "FT10_delta - EEG", "FT10_theta - EEG", "FT10_alpha - EEG", "FT10_beta - EEG",
+            "FC5_delta - EEG", "FC5_theta - EEG", "FC5_alpha - EEG", "FC5_beta - EEG",
+            "FC3_delta - EEG", "FC3_theta - EEG", "FC3_alpha - EEG", "FC3_beta - EEG",
+            "FC1_delta - EEG", "FC1_theta - EEG", "FC1_alpha - EEG", "FC1_beta - EEG",
+            "FC2_delta - EEG", "FC2_theta - EEG", "FC2_alpha - EEG", "FC2_beta - EEG",
+            "FC4_delta - EEG", "FC4_theta - EEG", "FC4_alpha - EEG", "FC4_beta - EEG",
+            "FC6_delta - EEG", "FC6_theta - EEG", "FC6_alpha - EEG", "FC6_beta - EEG",
+            "C5_delta - EEG", "C5_theta - EEG", "C5_alpha - EEG", "C5_beta - EEG",
+            "Cz_delta - EEG", "Cz_theta - EEG", "Cz_alpha - EEG", "Cz_beta - EEG",
+            "CP5_delta - EEG", "CP5_theta - EEG", "CP5_alpha - EEG", "CP5_beta - EEG",
+            "CP6_delta - EEG", "CP6_theta - EEG", "CP6_alpha - EEG", "CP6_beta - EEG",
+            "P5_delta - EEG", "P5_theta - EEG", "P5_alpha - EEG", "P5_beta - EEG",
+            "P3_delta - EEG", "P3_theta - EEG", "P3_alpha - EEG", "P3_beta - EEG",
+            "P1_delta - EEG", "P1_theta - EEG", "P1_alpha - EEG", "P1_beta - EEG",
+            "Pz_delta - EEG", "Pz_theta - EEG", "Pz_alpha - EEG", "Pz_beta - EEG",
+            "P4_delta - EEG", "P4_theta - EEG", "P4_alpha - EEG", "P4_beta - EEG",
+            "P6_delta - EEG", "P6_theta - EEG", "P6_alpha - EEG", "P6_beta - EEG"
+        ],
+    }
+
+    def get_feature_names(self, model_type):
+        processed_eeg_features = self._SEPARATED_FEATURES
+
+        # Pull condition-specific EEG streams
+        if model_type.afe_filter == "AFE":
+            return processed_eeg_features["Shared"] + processed_eeg_features["AFE Only"]
+        elif model_type.afe_filter == "noAFE":
+            return processed_eeg_features["Shared"] + processed_eeg_features["Non-AFE Only"]
+        else: # Use shared features
+            return processed_eeg_features["Shared"]
+        
+    @staticmethod
+    def get_separated_feature_names():
+        return ProcessedEEGGroup._SEPARATED_FEATURES
+
+class StrainGroup(BaseFeatureGroup):
+    def get_feature_names(self, model_type):
+        if model_type.feature_set == "Implicit":
+            # Output warning message for implicit vs. explicit models
+            warnings.warn("Strain cannot be used as a feature in implicit models. Feature removed.", stacklevel=2)
+
+            return []
+        
         return ["Strain [0/1]"]
-    return list(DEMOGRAPHIC_NAMES)
+    
+    def process(self, df, file_paths):
+        # Check if using reduced dataset by looking at the filename
+        main_filename = file_paths.get("main", "")
+        use_reduced_dataset = "reduced" in main_filename
+        
+        if use_reduced_dataset:
+            # Skip adding missing strain data for reduced dataset
+            df, gloc_trial = df, df["trial_id"]
+        else:
+            # Add missing strain during GOR labels based on GLOC Effectiveness Spreadsheet
+            df, gloc_trial = self.add_missing_strain(df)
 
+        # Create Strain Vector
+        event = df[EVENT_COL].to_numpy()
+        event_validated = df[EVENT_VALIDATED_COL].to_numpy()
+        strain_event = np.zeros(event.shape)
 
-def _process_eyetracking(df: pd.DataFrame, _file_paths: dict[str, Any]) -> pd.DataFrame:
-    df["Pupil Difference [mm]"] = (
-        df["Pupil diameter left [mm] - Tobii"] - df["Pupil diameter right [mm] - Tobii"]
-    )
-    return df
+        # Find labeled 'strain' and 'end GOR' markings in the event column
+        strain_indices = np.argwhere(event == STRAIN_LABEL)
+        end_GOR_indices = np.argwhere(event_validated == END_GOR_LABEL)
 
+        # Determine which trial strain label and end GOR label occur
+        trial_strain = gloc_trial[strain_indices[:, 0]]
+        trial_end_gor = gloc_trial[end_GOR_indices[:, 0]]
 
-def _process_g(df: pd.DataFrame, _file_paths: dict[str, Any]) -> pd.DataFrame:
-    df[MAGNITUDE_COL] = df[MAGNITUDE_COL].fillna(BASELINE_G)
-    return df
+        end_gor_lookup = {}
+        for trial_code in trial_strain.drop_duplicates():
+            contains_trial = trial_end_gor.str.contains(trial_code, regex=False)
+            if contains_trial.any():
+                end_gor_lookup[trial_code] = contains_trial[contains_trial].index.tolist()[0]
 
+        # when strain and eng GOR label occur on the same trial, set chunk from
+        # start of strain to end of GOR to 1, otherwise 0. This was implemented because
+        # some labels were missed.
+        for i in range(trial_strain.shape[0]):
+            end_gor_trial_index = end_gor_lookup.get(trial_strain.iloc[i])
+            if end_gor_trial_index is not None:
+                strain_event[strain_indices[i, 0]:end_gor_trial_index] = 1
 
-def _process_cognitive(df: pd.DataFrame, _file_paths: dict[str, Any]) -> pd.DataFrame:
-    df["Correct - Cog"] = (
-        df["Correct - Cog"]
-        .replace(
-            {
-                "correct": 1,
-                "no response": 0,
-                "incorrect": -1,
-                "NO VALUE": np.nan,
-            }
-        )
-        .infer_objects()
-    )
-    warnings.warn(
-        "Per information from Chris on 03/12/25, Cognitive data only collected right before and right after ROR.",
-        stacklevel=2,
-    )
-    return df
+        df["Strain [0/1]"] = strain_event
 
+        return df
 
-def _add_end_gor_label_if_available(
-    df: pd.DataFrame, trial_positions: np.ndarray, magnitude_g_trial: np.ndarray, gor_peak: int
-) -> None:
-    candidates = np.where(magnitude_g_trial[gor_peak:-1] == BASELINE_G)[0]
-    if len(candidates) > 0:
-        end_gor_label_index = df.index[trial_positions[gor_peak + int(candidates[0])]]
-        df.loc[end_gor_label_index, EVENT_VALIDATED_COL] = END_GOR_LABEL
+    def add_missing_strain(self, gloc_data_reduced):
+        # Add missing strain during GOR labels based on GLOC Effectiveness Spreadsheet
+        gloc_trial = gloc_data_reduced[TRIAL_ID_COL]
+        magnitude_g = gloc_data_reduced[MAGNITUDE_COL].to_numpy()
 
+        for trial_individual_coding in END_GOR_ONLY_TRIALS:
+            trial_index = gloc_data_reduced[TRIAL_ID_COL] == trial_individual_coding
+            magnitude_g_trial = magnitude_g[trial_index]
+            gor_peak = np.nanargmax(magnitude_g_trial[0:MAX_GOR_WINDOW])
+            self._add_end_gor_label_if_available(gloc_data_reduced, trial_index, magnitude_g_trial, gor_peak)
 
-def _add_missing_strain(df: pd.DataFrame) -> pd.DataFrame:
-    trial_series = df[TRIAL_ID_COL]
-    magnitude_g = df[MAGNITUDE_COL].to_numpy()
+        for trial_individual_coding, g_level_strain, add_end_gor, clear_existing_strain in STRAIN_RULES:
+            trial_index = gloc_data_reduced[TRIAL_ID_COL] == trial_individual_coding
+            magnitude_g_trial = magnitude_g[trial_index]
+            current_event = gloc_data_reduced[EVENT_COL][trial_index]
 
-    for trial_code in END_GOR_ONLY_TRIALS:
-        trial_mask = trial_series == trial_code
-        if not trial_mask.any():
-            continue
-        trial_positions = np.flatnonzero(trial_mask.to_numpy())
-        magnitude_g_trial = magnitude_g[trial_positions]
-        gor_peak = int(np.nanargmax(magnitude_g_trial[:MAX_GOR_WINDOW]))
-        _add_end_gor_label_if_available(df, trial_positions, magnitude_g_trial, gor_peak)
+            if clear_existing_strain:
+                mislabel_mask_strain = current_event.str.contains(STRAIN_LABEL)
+                gloc_data_reduced.loc[current_event[mislabel_mask_strain].index, EVENT_COL] = None
 
-    for trial_code, g_level_strain, add_end_gor, clear_existing_strain in STRAIN_RULES:
-        trial_mask = trial_series == trial_code
-        if not trial_mask.any():
-            continue
-        trial_positions = np.flatnonzero(trial_mask.to_numpy())
-        magnitude_g_trial = magnitude_g[trial_positions]
+            gor_peak = np.nanargmax(magnitude_g_trial[0:MAX_GOR_WINDOW])
+            magnitude_difference = np.abs(magnitude_g_trial - g_level_strain)[0:gor_peak]
+            closest_value_strain_index = np.nanargmin(magnitude_difference)
+            strain_label_index = trial_index.idxmax() + closest_value_strain_index
+            gloc_data_reduced.loc[strain_label_index, EVENT_COL] = STRAIN_LABEL
 
-        if clear_existing_strain:
-            current_event = df.loc[trial_mask, EVENT_COL]
-            mislabel_mask = current_event.str.contains(STRAIN_LABEL, na=False)
-            df.loc[current_event[mislabel_mask].index, EVENT_COL] = None
+            if add_end_gor:
+                self._add_end_gor_label_if_available(gloc_data_reduced, trial_index, magnitude_g_trial, gor_peak)
 
-        gor_peak = int(np.nanargmax(magnitude_g_trial[:MAX_GOR_WINDOW]))
-        magnitude_difference = np.abs(magnitude_g_trial - g_level_strain)[:gor_peak]
-        closest_idx = int(np.nanargmin(magnitude_difference))
-        strain_label_index = df.index[trial_positions[closest_idx]]
-        df.loc[strain_label_index, EVENT_COL] = STRAIN_LABEL
+        return gloc_data_reduced, gloc_trial
 
-        if add_end_gor:
-            _add_end_gor_label_if_available(df, trial_positions, magnitude_g_trial, gor_peak)
+    @staticmethod
+    def _add_end_gor_label_if_available(gloc_data_reduced, trial_index, magnitude_g_trial, gor_peak):
+        return_to_base_spin_candidates = np.where(magnitude_g_trial[gor_peak:-1] == BASELINE_G)[0]
+        if len(return_to_base_spin_candidates) > 0:
+            return_to_base_spin_index = return_to_base_spin_candidates[0]
+            end_gor_label_index = trial_index.idxmax() + gor_peak + return_to_base_spin_index
+            gloc_data_reduced.loc[end_gor_label_index, EVENT_VALIDATED_COL] = END_GOR_LABEL
+    
+class DemographicsGroup(BaseFeatureGroup):
+    def get_feature_names(self, model_type):
+        if model_type.feature_set == "Implicit":
+            # Output warning message for implicit vs. explicit models
+            warnings.warn("Demographics cannot be used as features in implicit models. Features removed.", stacklevel=2)
 
-    return df
+            return []
 
+        return self.demographic_names
 
-def _process_strain(df: pd.DataFrame, file_paths: dict[str, Any]) -> pd.DataFrame:
-    main_filename = file_paths.get("main", "")
-    if "reduced" not in main_filename:
-        df = _add_missing_strain(df)
+    def process(self, df, file_paths):
+        # Read and process demographics data
+        df, demographic_names = self.read_and_process_demographics(file_paths["demographic"], df)
 
-    gloc_trial = df[TRIAL_ID_COL]
-    event = df[EVENT_COL].to_numpy()
-    event_validated = df[EVENT_VALIDATED_COL].to_numpy()
-    strain_event = np.zeros(event.shape)
+        # Save for when calling get_feature_names
+        self.demographic_names = demographic_names
 
-    strain_positions = np.flatnonzero(event == STRAIN_LABEL)
-    end_gor_positions = np.flatnonzero(event_validated == END_GOR_LABEL)
+        return df
 
-    trial_strain = gloc_trial.iloc[strain_positions].to_numpy()
-    trial_end_gor = gloc_trial.iloc[end_gor_positions].astype(str).to_numpy()
+    def read_and_process_demographics(self, demographic_data_filename, gloc_data_reduced):
+        """
+        This function imports the demographics spreadsheet and appends the demographics
+        to the gloc_data_reduced variable. Each column represents one of the demographics
+        variables below. The column is filled by determining the participant for a specific
+        trial and filling the entire trial with that participants demographic data.
+        """
+        # Import demographics spreadsheet
+        demographics = pd.read_csv(demographic_data_filename)
+        float64_cols = demographics.select_dtypes(include="float64").columns
+        if len(float64_cols) > 0:
+            demographics = demographics.astype({col: "float32" for col in float64_cols})
 
-    end_gor_lookup: dict[Any, int] = {}
-    for trial_code in dict.fromkeys(trial_strain):
-        trial_code_str = str(trial_code)
-        for end_pos, end_trial in zip(end_gor_positions, trial_end_gor):
-            if trial_code_str in end_trial:
-                end_gor_lookup[trial_code] = int(end_pos)
-                break
+        all_demographics = demographics[DEMOGRAPHIC_SOURCE_COLUMNS]
 
-    for start_pos, trial_code in zip(strain_positions, trial_strain):
-        end_pos = end_gor_lookup.get(trial_code)
-        if end_pos is not None:
-            strain_event[start_pos:end_pos] = 1
+        # Initialize variables
+        participant_demographics = np.zeros((len(gloc_data_reduced), all_demographics.shape[1]))
+        length_previous_participant_data = -1
+        subject_values = gloc_data_reduced[SUBJECT_COL].to_numpy()
 
-    df["Strain [0/1]"] = strain_event
-    return df
+        # Organize all participant data in array same length as gloc_data_reduced
+        for i, participant in enumerate(PARTICIPANT_LIST):
+            length_current_participant_data = np.count_nonzero(subject_values == participant)
+            participant_demographics[
+                length_previous_participant_data + 1:length_previous_participant_data + 1 + length_current_participant_data, :
+            ] = all_demographics.iloc[i].to_numpy()
+            length_previous_participant_data = length_current_participant_data + length_previous_participant_data
 
+        # Create demographics data frame
+        demographics_concat = pd.DataFrame(participant_demographics, columns=DEMOGRAPHIC_NAMES)
 
-def _process_demographics(df: pd.DataFrame, file_paths: dict[str, Any]) -> pd.DataFrame:
-    demographics = pd.read_csv(file_paths["demographic"])
-    float64_cols = demographics.select_dtypes(include="float64").columns
-    if len(float64_cols) > 0:
-        demographics = demographics.astype({col: "float32" for col in float64_cols})
-
-    source_matrix = demographics[DEMOGRAPHIC_SOURCE_COLUMNS].to_numpy()
-    participant_demographics = np.zeros((len(df), len(DEMOGRAPHIC_NAMES)))
-    subject_values = df[SUBJECT_COL].to_numpy()
-
-    for i, participant in enumerate(PARTICIPANT_LIST[: len(source_matrix)]):
-        mask = subject_values == participant
-        if np.any(mask):
-            participant_demographics[mask] = source_matrix[i]
-
-    demographics_df = pd.DataFrame(
-        participant_demographics,
-        columns=DEMOGRAPHIC_NAMES,
-        index=df.index,
-    )
-    return pd.concat([df, demographics_df], axis=1)
-
-
-_GROUP_PROCESSORS = {
-    "eyetracking": _process_eyetracking,
-    "G": _process_g,
-    "cognitive": _process_cognitive,
-    "strain": _process_strain,
-    "demographics": _process_demographics,
+        # Append all demographic data to gloc data reduced
+        gloc_data_reduced = pd.concat([gloc_data_reduced, demographics_concat], axis=1)
+        return gloc_data_reduced, DEMOGRAPHIC_NAMES
+    
+FEATURE_REGISTRY = {
+    "ECG": ECGGroup(),
+    "BR": BRGroup(),
+    "temp": TempGroup(),
+    "eyetracking": EyeTrackingGroup(),
+    "G": GGroup(),
+    "cognitive": CognitiveGroup(),
+    "rawEEG": RawEEGGroup(),
+    "processedEEG": ProcessedEEGGroup(),
+    "strain": StrainGroup(),
+    "demographics": DemographicsGroup()
 }
-
-
-def apply_feature_processing(
-    df: pd.DataFrame,
-    feature_groups: Sequence[str],
-    file_paths: dict[str, Any],
-) -> pd.DataFrame:
-    """Apply requested feature-group preprocessing transforms to a DataFrame."""
-    for group_name in dict.fromkeys(feature_groups):
-        if group_name not in _ALL_FEATURE_GROUPS:
-            logger.warning("Feature group '%s' not recognized. Skipping.", group_name)
-            continue
-        processor = _GROUP_PROCESSORS.get(group_name)
-        if processor is not None:
-            df = processor(df, file_paths)
-    return df

@@ -6,8 +6,8 @@ channels:
   - nodefaults
 dependencies:
   - python=3.12
-  - cuda-version>=13.0,<=13.3
-  - cuml=26.10
+  - cuda-version>=13.0,<=13.2
+  - cuml=26.06
   - cupy
   - numpy
   - pandas
@@ -21,7 +21,7 @@ dependencies:
   - openpyxl
   - pip
   - pip:
-      - --extra-index-url https://download.pytorch.org/whl/cu134
+      - --extra-index-url https://download.pytorch.org/whl/cu132
       - torch
       - torchvision
       - faiss-cpu==1.14.3

@@ -1,4 +1,6 @@
 from abc import ABC, abstractmethod
+from enum import Enum
+import joblib
 import numpy as np
 from typing import Any, Dict, Optional, List
 
@@ -6,7 +8,7 @@ import torch
 from torch.utils.data import DataLoader
 from sklearn.utils.class_weight import compute_class_weight
 
-from src.experiment_utils import (
+from src.advanced_experiment_utils import (
 	baseline_down_select,
 	train_test_split_trials,
 	build_training_components,
@@ -14,6 +16,24 @@ from src.experiment_utils import (
 	train_with_early_stopping,
 	run_train_epoch,
 )
+from imblearn.metrics import geometric_mean_score
+from sklearn import metrics as sklearn_metrics
+
+
+class ModelInitStrategy(Enum):
+	"""Enum for specifying how to initialize a model during traditional classification.
+
+	Replaces the confusing (retrain, temporal) boolean pair with a single semantic strategy.
+	"""
+
+	RETRAIN_WITH_DEFAULTS = "retrain_with_defaults"
+	"""Train model using default hyperparameters (no best_params needed)."""
+
+	RETRAIN_WITH_CONFIG_PARAMS = "retrain_with_config_params"
+	"""Train model using hyperparameters from best_params dict (e.g., from JSON config)."""
+
+	LOAD_SAVED_MODEL = "load_saved_model"
+	"""Load a pre-trained model from disk (save_folder and model_name required)."""
 
 
 class BaseModel(ABC):
@@ -61,6 +81,17 @@ class BaseModel(ABC):
 	def predict(self, X: np.ndarray) -> np.ndarray:
 		pass
 
+	def evaluate(self, X: np.ndarray, y: np.ndarray) -> Dict[str, Any]:
+		preds = self.predict(X)
+		return {
+			"accuracy": sklearn_metrics.accuracy_score(y, preds),
+			"precision": sklearn_metrics.precision_score(y, preds),
+			"recall": sklearn_metrics.recall_score(y, preds),
+			"f1": sklearn_metrics.f1_score(y, preds),
+			"specificity": sklearn_metrics.recall_score(y, preds, pos_label=0),
+			"g_mean": geometric_mean_score(y, preds),
+		}
+
 	@abstractmethod
 	def save_model(self, path: str) -> None:
 		pass
@@ -78,8 +109,39 @@ class BaseModel(ABC):
 		pass
 
 
+class TraditionalModel(BaseModel):
+	@property
+	def is_traditional_model(self) -> bool:
+		return True
+
+	@property
+	def hpo_search_space(self) -> Dict[str, Any]:
+		raise NotImplementedError
+
+	def get_hpo_search_space(self) -> Any:
+		return self.hpo_search_space
+
+	def train(self, X: np.ndarray, y: np.ndarray, params: Optional[Dict[str, Any]] = None) -> None:
+		self.model.fit(X, y)
+
+	def predict(self, X: np.ndarray) -> np.ndarray:
+		return self.model.predict(X)
+
+	def save_model(self, path: str) -> None:
+		joblib.dump(self.model, path)
+
+	def load_model(self, path: str) -> None:
+		self.model = joblib.load(path)
+
+	def get_model_parameters(self) -> Dict[str, Any]:
+		return self.model.get_params()
+
+	def set_model_parameters(self, model_hyperparameters: Dict[str, Any]) -> None:
+		self.model.set_params(**model_hyperparameters)
+
+
 class AdvancedModel(BaseModel):
-	def __init__(self, model_hyperparameters: Optional[Dict[str, Any]] = None, **_kwargs: Any):
+	def __init__(self, model_hyperparameters: Optional[Dict[str, Any]] = None):
 		super().__init__(model_hyperparameters)
 		self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 		self.hpo_config: Dict[str, Any] = {}

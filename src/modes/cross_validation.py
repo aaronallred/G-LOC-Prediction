@@ -2,7 +2,7 @@
 
 This module keeps the existing traditional cross-validation contract while adding Optuna
 HPO for advanced models (LogRegTS, LSTM, NAM, TCN, Trans), aligned with the legacy
-`legacy-codebase/cross_validation_enhanced.py` orchestration pattern.
+`src/scripts/cross_validation_enhanced.py` orchestration pattern.
 """
 
 import json
@@ -14,27 +14,27 @@ import joblib
 import numpy as np
 import optuna
 import torch
+from imblearn.metrics import geometric_mean_score
 from sklearn import metrics
 
-from sklearn.linear_model import LassoCV, RidgeCV
+from sklearn.linear_model import Lasso, LassoCV, RidgeCV
 from sklearn.utils.class_weight import compute_class_weight
 from skopt import BayesSearchCV
+from skopt.space import Real
 from torch.utils.data import DataLoader
 
 from src.Data_Pipeline.data_pipeline import DataPipeline
-from src.experiment_utils import (
-	apply_imbalance,
+from src.advanced_experiment_utils import (
 	baseline_down_select,
 	train_test_split_trials,
 	build_training_components,
 	build_sampler,
-	compute_classification_metrics,
 	train_with_early_stopping,
 	get_advanced_predictions_and_targets,
 )
-from src.models.base import BaseModel, AdvancedModel
+from src.models.base import BaseModel, TraditionalModel, AdvancedModel
 from src.models.model_factory import ModelFactory
-from src.models.traditional import TraditionalModel
+from src.traditional_experiment_utils import apply_imbalance
 
 logger = logging.getLogger(__name__)
 
@@ -90,7 +90,10 @@ def _run_advanced_model_cv_fold(
 	)
 
 	# Calculate performance metrics via the external pure function
-	metrics_out = compute_classification_metrics(actual_labels, predicted_labels)
+	metrics_out = _evaluate_model(actual_labels, predicted_labels)
+
+	if "specificity" not in metrics_out or "g_mean" not in metrics_out:
+		raise RuntimeError(f"Advanced model execution output missing contract elements.")
 
 	return _build_fold_result(kfold_id, metrics_out, len(X_train), len(X_val), best_params)
 
@@ -203,7 +206,7 @@ def _run_traditional_model_cv_fold(
 		class_weight: Optional[str] = None,
 		feature_names: Optional[List[str]] = None,
 		traditional_hpo_config: Optional[Dict[str, Any]] = None,
-) -> Tuple[Dict[str, Any], Any]:
+) -> Dict[str, Any]:
 	"""
 	Run a single fold of cross-validation for a traditional model.
 
@@ -261,7 +264,7 @@ def _run_traditional_model_cv_fold(
 	)
 
 	preds = search.predict(X_test)
-	fold_performance_summary = compute_classification_metrics(y_test, preds)
+	fold_performance_summary = _evaluate_model(y_test, preds)
 
 	# Build fold result dictionary
 	fold_result = _build_fold_result(
@@ -275,6 +278,37 @@ def _run_traditional_model_cv_fold(
 
 	return fold_result, search
 
+
+def _lasso_feature_selection_bayes(
+		X_train: np.ndarray,
+		X_test: np.ndarray,
+		y_train: np.ndarray,
+		feature_names: List[str],
+		random_seed: int
+) -> Tuple[np.ndarray, np.ndarray, List[str]]:
+	"""
+	Find optimal lasso alpha parameter and fits a lasso model to determine
+	most important features. This should only see the 'training' data.
+
+	Deemed an old, inefficient method
+	"""
+
+	search = BayesSearchCV(
+		estimator=Lasso(random_state=random_seed),
+		search_spaces={"alpha": Real(1e-5, 100, prior="log-uniform")},
+		cv=3,
+		n_iter=50,
+		random_state=random_seed,
+		verbose=1,
+	)
+	search.fit(X_train, np.ravel(y_train))
+
+	best_lasso = search.best_estimator_
+	lasso_optimal_coef = np.abs(best_lasso.coef_)
+	selected_features_indices = np.where(lasso_optimal_coef != 0)[0]
+	selected_features = np.array(feature_names)[selected_features_indices].tolist()
+
+	return X_train[:, selected_features_indices], X_test[:, selected_features_indices], selected_features
 
 def _lasso_feature_selection(
 		X_train: np.ndarray,
@@ -416,6 +450,27 @@ def _run_traditional_hpo(
 	return {"best_params": best_params, "summary": summary}, searcher
 
 
+def _evaluate_model(
+		actual: np.ndarray,
+		preds: np.ndarray
+) -> Dict[str, Any]:
+	accuracy = metrics.accuracy_score(actual, preds)
+	precision = metrics.precision_score(actual, preds)
+	recall = metrics.recall_score(actual, preds)
+	f1 = metrics.f1_score(actual, preds)
+	specificity = metrics.recall_score(actual, preds, pos_label=0)
+	g_mean = geometric_mean_score(actual, preds)
+
+	return {
+		"accuracy": accuracy,
+		"precision": precision,
+		"recall": recall,
+		"f1": f1,
+		"specificity": specificity,
+		"g_mean": g_mean
+	}
+
+
 def run_cross_validation(
 		config: dict[str, Any],
 		pipeline: DataPipeline,
@@ -459,8 +514,9 @@ def run_cross_validation(
 	pipeline.set_random_seed(random_seed)
 	pipeline.set_model_type(model_type)
 
-	for model_name in models:
-		model = model_factory.create_model(model_name)
+	for model in models:
+		# Use a dummy model to get its metadata
+		model = model_factory.create_model(model)
 
 		logger.info(f"\n{'=' * 60}")
 		logger.info(f"Cross-validating model: {model.name}")
@@ -471,20 +527,36 @@ def run_cross_validation(
 
 		logger.info(f"Loading data for model {model.name}...")
 
-		fold_cache = None
-		if not model.is_traditional_model:
+		fold_cache = None  # For advanced models: cache fold data upfront
+
+		if model.is_traditional_model:
+			# Traditional models now call get_data per fold for fold-aware standardization.
+			pass  # Dispatch inside fold loop below
+		else:
+			# Advanced models: require advanced_hpo config and pre-cache fold data
+			# This will raise ValueError if advanced_hpo is missing or invalid
 			advanced_hpo_cfg = cross_validation_config["advanced_hpo"]
+			# Convert normalized advanced_hpo into model-level hpo_config expected by _run_advanced_model_hpo
+			# Note: Parser provides both user-facing parameters (use_sampler, final_early_stop, objective_var, trials)
+			# and hardcoded Optuna-level defaults (train_fraction, timeout, sampler_seed, pruner_startup_trials, pruner_warmup_steps)
 			model_hpo_config = {
 				"enabled": True,
 				"n_trials": int(advanced_hpo_cfg["trials"]),
+				"timeout": advanced_hpo_cfg.get("timeout"),
 				"metric": advanced_hpo_cfg.get("metric", str(advanced_hpo_cfg.get("objective_var", "f1")).lower()),
+				"train_fraction": float(advanced_hpo_cfg.get("train_fraction", 0.8)),
+				"sampler_seed": advanced_hpo_cfg.get("sampler_seed"),
+				"pruner_startup_trials": advanced_hpo_cfg.get("pruner_startup_trials"),
+				"pruner_warmup_steps": advanced_hpo_cfg.get("pruner_warmup_steps"),
 				"use_sampler": bool(advanced_hpo_cfg["use_sampler"]),
 				"final_early_stop": bool(advanced_hpo_cfg["final_early_stop"]),
 				"class_weight": class_weight or "balanced",
 			}
+
 			fold_cache = _cache_fold_data_for_advanced_models(
 				pipeline, model, num_splits, random_seed
 			)
+			X, y = None, None
 
 		for fold_idx in range(num_splits):
 			fold_dir = model_results_dir / f"fold_{fold_idx}"
@@ -512,6 +584,7 @@ def run_cross_validation(
 					traditional_hpo_config=traditional_hpo_config,
 				)
 
+				# Save BayesSearchCV model in fold folder
 				fold_model_dir = fold_dir / "model.pkl"
 				with open(fold_model_dir, "wb") as f:
 					joblib.dump(search, f)
@@ -519,6 +592,7 @@ def run_cross_validation(
 			else:
 				X_train, X_val, y_train, y_val, features = fold_cache[fold_idx]
 
+				# Expose feature list to the wrapper for baseline down-selection
 				model.all_features = features
 				model.hpo_config = model_hpo_config
 
@@ -536,6 +610,8 @@ def run_cross_validation(
 					fold_dir=fold_dir,
 				)
 
+			# Save fold metrics in fold folder
+			fold_dir.mkdir(parents=True, exist_ok=True)
 			fold_result_path = fold_dir / "fold_result.json"
 			with open(fold_result_path, "w") as f:
 				json.dump(fold_result, f, indent=4)

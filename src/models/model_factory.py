@@ -1,15 +1,33 @@
-from functools import partial
-from typing import Any, Callable, Dict, Optional
+from typing import Any, Dict, Optional, Type
 
-from .advanced import ADVANCED_MODEL_CLASSES
 from .base import BaseModel
-from .traditional import TRADITIONAL_MODEL_SPECS, TraditionalModel
+from .extreme_gradient_boosting import ExtremeGradientBoostingModel
+from .k_nearest_neighbors import KNearestNeighborsModel
+from .linear_discriminant_analysis import LinearDiscriminantAnalysisModel
+from .logistic_regression import LogisticRegressionModel
+from .random_forest import RandomForestModel
+from .support_vector_machine import SupportVectorMachineModel
+from .lstm import LSTMModel
+from .logistic_regression_ts import LogRegTSModel
+from .tcn import TCNModel
+from .transformer import TransformerModel
+from .xgboost import XGBoostModel
+
 
 
 class ModelFactory:
-	MODEL_FACTORIES_BY_NAME: Dict[str, Callable[..., BaseModel]] = {
-		**{name: partial(TraditionalModel, name) for name in TRADITIONAL_MODEL_SPECS},
-		**ADVANCED_MODEL_CLASSES,
+	MODEL_FACTORIES_BY_NAME: Dict[str, Type[BaseModel]] = {
+		"LogReg": LogisticRegressionModel,
+		"RF": RandomForestModel,
+		"LDA": LinearDiscriminantAnalysisModel,
+		"SVM": SupportVectorMachineModel,
+		"EGB": ExtremeGradientBoostingModel,
+		"KNN": KNearestNeighborsModel,
+		"XGB": XGBoostModel,
+		"LSTM": LSTMModel,
+		"LogRegTS": LogRegTSModel,
+		"TCN": TCNModel,
+		"Trans": TransformerModel
 	}
 
 	@classmethod
@@ -21,5 +39,5 @@ class ModelFactory:
 		model_factory = cls.MODEL_FACTORIES_BY_NAME.get(model_name)
 		if model_factory is None:
 			raise ValueError(f"Model '{model_name}' is not supported.")
-
+		
 		return model_factory(model_hyperparameters)

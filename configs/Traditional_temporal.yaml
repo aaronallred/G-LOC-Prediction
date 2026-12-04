@@ -20,12 +20,11 @@ traditional_data_parameters:
   data_rate: 25
   offset: 0
   time_start: 0
-  standardize_s1: true
 
 temporal_evaluation:
   training:
     enabled: true
-    models: [LogReg, SVM]           # subset of review.models (trains remaining models assuming LDA/RF/KNN/XGB results exist); fastest first
+    models: [LogReg, SVM]           # fastest first; a failure stops the remaining models
     model_type: !ModelType [Complete, Explicit]
     horizons: {start: 0, stop: 20, step: 1}       # legacy sweep was 0-20 s
     num_splits: 10
@@ -36,7 +35,7 @@ temporal_evaluation:
     save_models: false
   review:
     enabled: true
-    models: [LDA, RF, KNN, LogReg, SVM, XGB]  # reviews all 6 traditional models from save_results_folder
+    models: [LDA, RF, KNN, LogReg, SVM, XGB]
 
     model_type: !ModelType [Complete, Explicit]
     save_results_folder: Results/Traditional_Temporal   # must match training's save_results_folder

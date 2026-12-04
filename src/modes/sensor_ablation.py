@@ -3,17 +3,18 @@ import logging
 from pathlib import Path
 
 import numpy as np
+import yaml
+from imblearn.metrics import geometric_mean_score
+from sklearn import metrics
 
 from src.Data_Pipeline.data_pipeline import DataPipeline
-from src.experiment_utils import (
+from src.advanced_experiment_utils import (
     baseline_down_select,
-    compute_classification_metrics,
     get_advanced_predictions_and_targets,
-    get_hyperparameters_from_json,
-    plot_f1_violin_with_stream_matrix,
-    save_run_config,
 )
 from src.models.model_factory import ModelFactory
+from src.traditional_experiment_utils import get_hyperparameters_from_json, \
+    plot_f1_violin_with_stream_matrix
 
 
 def run_sensor_ablation_training(
@@ -34,13 +35,15 @@ def run_sensor_ablation_training(
     results_root = Path(training_config["save_results_folder"]) / model_type.get_folder_name()
     results_root.mkdir(parents=True, exist_ok=True)
 
-    config_path = save_run_config(config, results_root)
+    config_path = _save_run_config(config, results_root)
     logging.info("Saved run config to %s", config_path)
 
     pipeline.set_random_seed(training_config["random_seed"])
     pipeline.set_model_type(model_type)
 
-    feature_group = "raw" if manual_ablation else "cache"
+    feature_group = "cache"
+    if manual_ablation == True:
+        feature_group = "raw"
     logging.info("Feature Group: %s", feature_group)
 
     for group_index, feature_streams in enumerate(feature_stream_groups, start=1):
@@ -56,24 +59,37 @@ def run_sensor_ablation_training(
             output_dir = results_root / proto_model.name / stream_str
             output_dir.mkdir(parents=True, exist_ok=True)
 
-            fold_results = _run_ablation_folds(
-                model=proto_model,
-                model_factory=model_factory,
-                hyperparameters=hyperparameters,
-                pipeline=pipeline,
-                feature_streams=feature_streams,
-                feature_group=feature_group,
-                class_weight=class_weight,
-                num_splits=num_splits,
-                random_seed=training_config["random_seed"],
-                output_dir=output_dir,
-            )
+            if proto_model.is_traditional_model:
+                fold_results = _run_traditional_ablation(
+                    model=proto_model,
+                    model_factory=model_factory,
+                    hyperparameters=hyperparameters,
+                    pipeline=pipeline,
+                    feature_streams=feature_streams,
+                    feature_group=feature_group,
+                    class_weight=class_weight,
+                    num_splits=num_splits,
+                    random_seed=training_config["random_seed"],
+                    output_dir=output_dir,
+                )
+            else:
+                fold_results = _run_advanced_ablation(
+                    model=proto_model,
+                    model_factory=model_factory,
+                    hyperparameters=hyperparameters,
+                    pipeline=pipeline,
+                    feature_streams=feature_streams,
+                    class_weight=class_weight,
+                    num_splits=num_splits,
+                    random_seed=training_config["random_seed"],
+                    output_dir=output_dir,
+                )
 
             summary_path = _save_summary(output_dir, hyperparameters, fold_results)
             logging.info("Saved summary to %s", summary_path)
 
 
-def _run_ablation_folds(
+def _run_traditional_ablation(
         model,
         model_factory: ModelFactory,
         hyperparameters: dict,
@@ -86,51 +102,30 @@ def _run_ablation_folds(
         output_dir: Path,
 ) -> list[dict]:
     fold_results: list[dict] = []
-    is_traditional = model.is_traditional_model
-    ext = ".pkl" if is_traditional else ".pt"
+    ext = ".pkl" if model.is_traditional_model else ".pt"
 
     for kfold_id in range(num_splits):
         logging.info("Running fold %d/%d", kfold_id + 1, num_splits)
-        get_data_kwargs: dict = {
-            "model": model,
-            "kfold_id": kfold_id,
-            "num_splits": num_splits,
-            "feature_streams": feature_streams,
-        }
-        if is_traditional:
-            get_data_kwargs.update(
-                return_feature_names=True,
-                traditional_feature_selection=feature_group,
-                save_preprocessing_artifacts_path=str(output_dir / f"preprocessing_artifacts_fold_{kfold_id}.json"),
-            )
-
-        X_train, X_test, y_train, y_test, features = pipeline.get_data(**get_data_kwargs)
+        artifacts_path = str(output_dir / f"preprocessing_artifacts_fold_{kfold_id}.json")
+        X_train, X_test, y_train, y_test, _ = pipeline.get_data(
+            model=model,
+            kfold_id=kfold_id,
+            num_splits=num_splits,
+            feature_streams=feature_streams,
+            return_feature_names=True,
+            traditional_feature_selection=feature_group,
+            save_preprocessing_artifacts_path=artifacts_path,
+        )
 
         fold_model = model_factory.create_model(model.name, model_hyperparameters=hyperparameters)
+        if class_weight is not None and "class_weight" in fold_model.get_model_parameters():
+            fold_model.set_model_parameters({"class_weight": class_weight})
         if "random_state" in fold_model.get_model_parameters():
             fold_model.set_model_parameters({"random_state": random_seed})
 
-        if is_traditional:
-            if class_weight is not None and "class_weight" in fold_model.get_model_parameters():
-                fold_model.set_model_parameters({"class_weight": class_weight})
-            fold_model.train(X_train, y_train)
-            actual_labels, predicted_labels = y_test, fold_model.predict(X_test)
-        else:
-            fold_model.all_features = features
-            fold_model.train(X_train, y_train, class_weight=class_weight)
-            X_test_ds, _ = baseline_down_select(
-                X_test, fold_model.all_features, fold_model.best_params["baseline_method"]
-            )
-            actual_labels, predicted_labels = get_advanced_predictions_and_targets(
-                model=fold_model,
-                X=X_test_ds,
-                y=y_test,
-                sequence_length=fold_model.best_params["sequence_length"],
-                step_size=10,
-                batch_size=fold_model.best_params["batch_size"],
-            )
-
-        fold_result = compute_classification_metrics(actual_labels, predicted_labels)
+        fold_model.train(X_train, y_train)
+        y_pred = fold_model.predict(X_test)
+        fold_result = _evaluate_model(y_test, y_pred)
         fold_results.append(fold_result)
 
         model_path = output_dir / f"fold_{kfold_id}{ext}"
@@ -143,6 +138,92 @@ def _run_ablation_folds(
         logging.info("Saved trained model to %s", model_path)
 
     return fold_results
+
+
+def _run_advanced_ablation(
+        model,
+        model_factory: ModelFactory,
+        hyperparameters: dict,
+        pipeline: DataPipeline,
+        feature_streams: list[str],
+        class_weight,
+        num_splits: int,
+        random_seed: int,
+        output_dir: Path,
+) -> list[dict]:
+    fold_results: list[dict] = []
+
+    for kfold_id in range(num_splits):
+        logging.info("Running fold %d/%d", kfold_id + 1, num_splits)
+        X_train, X_test, y_train, y_test, features = pipeline.get_data(
+            model=model, kfold_id=kfold_id, num_splits=num_splits,
+            feature_streams=feature_streams,
+        )
+
+        fold_model = model_factory.create_model(model.name, model_hyperparameters=hyperparameters)
+        fold_model.all_features = features
+        if "random_state" in fold_model.get_model_parameters():
+            fold_model.set_model_parameters({"random_state": random_seed})
+
+        fold_model.train(X_train, y_train, class_weight=class_weight)
+
+        X_test_ds, _ = baseline_down_select(X_test, fold_model.all_features, fold_model.best_params["baseline_method"])
+        actual_labels, predicted_labels = get_advanced_predictions_and_targets(
+            model=fold_model,
+            X=X_test_ds,
+            y=y_test,
+            sequence_length=fold_model.best_params["sequence_length"],
+            step_size=10,
+            batch_size=fold_model.best_params["batch_size"],
+        )
+        fold_result = _evaluate_model(actual_labels, predicted_labels)
+        fold_results.append(fold_result)
+
+        model_path = output_dir / f"fold_{kfold_id}.pt"
+        fold_model.save_model(str(model_path))
+
+        logging.info(
+            "Metrics for %s | streams=%s | fold=%d: %s",
+            fold_model.name, feature_streams, kfold_id, fold_result,
+        )
+        logging.info("Saved trained model to %s", model_path)
+
+    return fold_results
+
+
+def _evaluate_model(y_test: np.ndarray, y_pred: np.ndarray) -> dict:
+    accuracy = metrics.accuracy_score(y_test, y_pred)
+    precision = metrics.precision_score(y_test, y_pred)
+    recall = metrics.recall_score(y_test, y_pred)
+    f1 = metrics.f1_score(y_test, y_pred)
+    specificity = metrics.recall_score(y_test, y_pred, pos_label=0)
+    g_mean = geometric_mean_score(y_test, y_pred)
+
+    return {
+        "accuracy": accuracy,
+        "precision": precision,
+        "recall": recall,
+        "f1": f1,
+        "specificity": specificity,
+        "g_mean": g_mean,
+    }
+
+
+def _save_run_config(config: dict, dest_dir: Path) -> Path:
+    class _SafeDumper(yaml.SafeDumper):
+        pass
+
+    def _represent_object(dumper, obj):
+        if hasattr(obj, "__dict__"):
+            return dumper.represent_mapping("tag:yaml.org,2002:map", obj.__dict__)
+        return dumper.represent_str(str(obj))
+
+    _SafeDumper.add_representer(None, _represent_object)
+
+    config_path = dest_dir / "run_config.yaml"
+    with open(config_path, "w") as handle:
+        yaml.dump(config, handle, Dumper=_SafeDumper, sort_keys=False)
+    return config_path
 
 
 def _save_summary(

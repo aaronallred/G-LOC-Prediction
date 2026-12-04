@@ -1,4 +1,4 @@
-data_path: ./data_reduced
+data_path: /home/jasper_shen/Projects/G-LOC-Prediction/data_reduced
 shared_data_parameters:
   subject_to_analyze: null
   trial_to_analyze: null
@@ -23,12 +23,15 @@ cross_validation:
   enabled: true
   # Mode-specific parameters
   #  models: [ EGB, XGB, KNN, LDA, LogReg, RF, SVM, LSTM, TCN, Trans, LogRegTS ] <- All models
-  models: [ EGB, LSTM ]
+  models: [ KNN, LSTM ]
   model_type: !ModelType [ Complete, Explicit ]
   random_seed: 42
   num_splits: 2
-  save_results_folder: Results/Cross_Validation_TEST
+  save_results_folder: Result
+
+  s/Cross_Validation_TEST
   class_weight: null
+  manual: true
   advanced_hpo:
     use_sampler: true
     final_early_stop: true

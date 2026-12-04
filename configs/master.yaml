@@ -1,4 +1,4 @@
-data_path: ./data
+data_path: /home/gloc/G-LOC-Prediction/data/
 shared_data_parameters:
   subject_to_analyze: null
   trial_to_analyze: null
@@ -29,10 +29,6 @@ cross_validation:
   num_splits: 10
   save_results_folder: Results/Cross_Validation
   class_weight: null
-  traditional_hpo:
-    n_iter: 30
-    cv: 3
-    scoring: f1
   advanced_hpo:
     use_sampler: true
     final_early_stop: false
@@ -42,7 +38,6 @@ cross_validation:
 sensor_ablation:
   training:
     enabled: true
-    manual_ablation: false
     save_results_folder: Results/Sensor_Ablation
     median_hyperparameters_folder: Results/Cross_Validation
     # Mode-specific parameters
@@ -72,15 +67,3 @@ feature_space_review:
   models: [ KNN, EGB ]
   model_type: !ModelType [ Complete, Explicit ]
   median_hyperparameters_folder: Results/Cross_Validation
-
-temporal_evaluation:
-  training:
-    enabled: false
-  review:
-    enabled: false
-
-shap_analysis:
-  enabled: false
-
-real_time_equivital:
-  enabled: false
